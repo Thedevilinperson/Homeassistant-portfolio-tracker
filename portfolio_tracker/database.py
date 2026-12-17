@@ -1110,6 +1110,42 @@ def dividend_net_eur(d: dict) -> float:
     return dividend_gross_eur(d) - (w or 0.0)
 
 
+# Velden van de keten en de kolom met hun munt. De Belgische RV heeft geen eigen
+# muntkolom: ze wordt op ③ berekend en staat dus altijd in de munt van ③.
+DIV_CHAIN_FIELDS = {
+    "gross_before_wht": "gross_before_wht_cur",   # ①
+    "foreign_wht_amt":  "foreign_wht_cur",        # ②
+    "gross_after_wht":  "gross_after_wht_cur",    # ③
+    "belgian_rv_amt":   "gross_after_wht_cur",    # 🇧🇪 RV
+    "net_received":     "net_received_cur",       # ④
+}
+
+
+def dividend_field_cur(d: dict, field: str) -> str:
+    """Munt van één veld van de keten (valt terug op de munt van de lijn)."""
+    c = d.get(DIV_CHAIN_FIELDS.get(field, ""))
+    return (c or d.get("currency") or "EUR").upper()
+
+
+def dividend_field_eur(d: dict, field: str) -> float | None:
+    """EUR-tegenwaarde van één veld van de keten, in ZIJN EIGEN munt.
+
+    Elk veld kan een andere munt hebben (bv. ① en ② in USD, ③ in EUR). fx_rate op
+    de lijn is de koers van de munt van de lijn (= die van het hoofdveld); een veld
+    in EUR wordt dus NIET nog eens omgerekend. None = veld leeg, of een tweede
+    vreemde munt waarvoor de lijn geen koers heeft — nooit een stille terugval op 1."""
+    v = d.get(field)
+    if v is None:
+        return None
+    cur = dividend_field_cur(d, field)
+    if cur == "EUR":
+        return float(v)
+    if cur == (d.get("currency") or "EUR").upper():
+        fx = d.get("fx_rate")
+        return float(v) * float(fx) if fx else None
+    return None
+
+
 def dividend_cash_eur(d: dict) -> float:
     """Cashbedrag (EUR) voor het cash-grootboek.
 

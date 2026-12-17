@@ -962,9 +962,23 @@ marktkoers. Precies dezelfde werking als bij transacties.
 > dat één koers daar niet voor kan gelden — voer zulke gevallen beter als aparte
 > lijnen in.
 
+**Vreemde munt én EUR in dezelfde keten.** Elk veld ①-④ heeft zijn eigen munt. Bij
+een Amerikaans aandeel bij Degiro staan ① bruto en ② bronbelasting in USD, terwijl
+③ (wat op je rekening komt) al in EUR staat: je broker rekende zelf om. Kies dan bij
+③ gewoon EUR. De app rekent de keten in euro na en leidt de koers die je broker
+gebruikte af uit je eigen bedragen: ③ ÷ (① − ②). Zo klopt ① − ② = ③ ook in euro,
+en komt in de aangifte exact het bedrag van ③ terecht. Wijkt die koers meer dan 3%
+af van de marktkoers, dan waarschuwt de app: dan is er wellicht een bedrag verkeerd
+overgetikt. Een afgeleid ④ staat in de munt van ③, en de Belgische RV altijd ook.
+
 **Overzicht** toont alle inkomsten in een bewerkbare tabel, met bovenaan hoeveel je via
-je aangifte fiscaal kunt recupereren. De kolommen **FX-koers** en **FX eigen** werken
+je aangifte fiscaal kunt recupereren. Elk bedrag staat met zijn eigen munt in de cel,
+bv. `8.45 USD` of `6.64 EUR`. Pas je een bedrag aan, typ dan ook de munt mee
+(`6,64 EUR`, `€ 6,64` en `USD 8.45` werken allemaal); typ je enkel een getal, dan
+blijft de munt van de cel behouden. De kolommen **FX-koers** en **FX eigen** werken
 zoals bij transacties: pas je de koers aan, dan wordt het vinkje automatisch gezet.
+Bij een lijn met vreemde munt en EUR door elkaar toont FX-koers de koers die uit je
+bedragen volgt.
 
 De **herberekening** werkt zoals bij transacties: eerst een voorbeeld van wat zou
 wijzigen, dan pas uitvoeren.
@@ -974,6 +988,7 @@ wijzigen, dan pas uitvoeren.
 | Gewone lijn | De historische marktkoers van de dividenddatum | Herberekend |
 | Eigen wisselkoers (💱) | **Jouw** koers blijft behouden | Herberekend op jouw koers |
 | Handmatig gecorrigeerd (🔒) | Ongemoeid | Ongemoeid, tenzij je uitdrukkelijk kiest voor overschrijven |
+| Vreemde munt én EUR (🔀) | Afgeleid uit ① − ② en ③ | ①-③ blijven zoals ingevoerd; ④, RV en EUR-bedragen herrekend |
 
 Let op het verschil tussen de twee markeringen. 🔒 betekent dat je de **bedragen** hebt
 aangepast en dat de hele lijn met rust gelaten wordt. 💱 betekent enkel dat de
@@ -1002,6 +1017,19 @@ Het fiscale jaaroverzicht, per boekjaar te kiezen.
 - **Dividendfiscaliteit**: wat er ingehouden werd en wat je via je aangifte kunt
   terugkrijgen, inclusief het forfaitair gedeelte buitenlandse belasting voor Franse
   aandelen als je dat ingeschakeld hebt.
+- **Onderworpen dividenden en hun stelsel**: per dividend van het jaar onder welk
+  stelsel het valt, met een samenvatting per stelsel:
+
+  | Stelsel | Wanneer | Gevolg |
+  |---|---|---|
+  | Vrijstelling gewone aandelen | Gewoon aandeel, RV ingehouden, past in de korf | RV terug te vorderen via de aangifte |
+  | Deels vrijgesteld | Idem, maar de korf raakt vol tijdens deze lijn | Deel terug te vorderen, rest bevrijdend |
+  | RV bevrijdend | RV ingehouden, korf al vol (of fonds/ETF) | Niets te doen: de voorheffing is de eindbelasting |
+  | Zelf aan te geven | Geen Belgische RV ingehouden | Aangeven, 30% verschuldigd |
+
+  De korf wordt gevuld met het hoogste RV-tarief eerst; bij gelijk tarief de oudste
+  lijn eerst. De **grondslag** is het dividend na buitenlandse bronbelasting, in EUR.
+  Het zijn dezelfde cijfers als op de Aangifte-pagina.
 - Een uitklapbaar blok met de wetgeving zoals de app ze toepast.
 
 ### 5.10 📋 Aangifte

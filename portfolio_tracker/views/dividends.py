@@ -4,6 +4,7 @@ views/dividends.py — pagina 'Dividenden'.
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
@@ -18,12 +19,73 @@ import market_data as md
 from views.common import (
     _cell_eq, _date_or_none, _div_fx_widget, _recompute_dividend_chain,
     _section_radio, _short_ts, asset_label, asset_name_map, clear_cache,
-    compute_eur, dividend_gross_eur, dividend_net_eur, eur, multiselect_delete,
-    show_df
+    compute_eur, dividend_amount_columns, dividend_chain_fields, dividend_gross_eur,
+    dividend_net_eur, eur, multiselect_delete, resolve_div_chain, show_df
 )
 from views.common import calendar_rows as common_calendar_rows
 
 logger = logging.getLogger("app.dividends")
+
+
+# ── Bedrag met munt in één tabelcel ─────────────────────────────────────────
+_CUR_SYMBOLS = {"€": "EUR", "$": "USD", "£": "GBP"}
+
+
+def _amt_txt(v, cur) -> str:
+    """'8.45 USD' — bedrag met zijn eigen munt, voor een tabelcel. Leeg = ''."""
+    if v is None:
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    s = f"{float(v):.6f}".rstrip("0").rstrip(".")
+    return f"{s} {(cur or 'EUR').upper()}"
+
+
+def _parse_amt(text, default_cur: str) -> tuple[float | None, str]:
+    """Lees '8.45 USD', 'USD 8.45', '€ 6,64', '1.234,50 EUR' of gewoon '6.64'.
+
+    Zonder munt blijft default_cur (de munt die de cel al had). Leeg = (None, munt).
+    Gooit ValueError bij iets wat geen bedrag is — liever een duidelijke melding
+    dan een stil verkeerd getal."""
+    cur = (default_cur or "EUR").upper()
+    if text is None:
+        return None, cur
+    if isinstance(text, (int, float)):
+        if pd.isna(text):
+            return None, cur
+        return float(text), cur
+    s = str(text).strip()
+    if not s:
+        return None, cur
+    for sym, code in _CUR_SYMBOLS.items():
+        if sym in s:
+            cur = code
+            s = s.replace(sym, " ")
+    m = re.search(r"[A-Za-z]{3}", s)
+    if m:
+        cur = m.group(0).upper()
+        s = (s[:m.start()] + " " + s[m.end():])
+    if re.search(r"[A-Za-z]", s):
+        raise ValueError(f"'{text}' is geen bedrag")
+    num = s.replace(" ", "").replace("\u00a0", "")
+    if "," in num and "." in num:
+        # Het laatste scheidingsteken is het decimale; het andere is duizendtallen.
+        if num.rfind(",") > num.rfind("."):
+            num = num.replace(".", "").replace(",", ".")
+        else:
+            num = num.replace(",", "")
+    else:
+        num = num.replace(",", ".")
+    try:
+        v = float(num)
+    except ValueError:
+        raise ValueError(f"'{text}' is geen bedrag") from None
+    if v < 0:
+        raise ValueError("een bedrag kan niet negatief zijn")
+    return v, cur
 
 
 # ── PAGINA: Dividenden ────────────────────────────────────────────────────────
@@ -456,6 +518,11 @@ def page_dividends():
                                              "B": _src.get("foreign_wht_amt"),
                                              "C": _src.get("gross_after_wht"),
                                              "D": _src.get("net_received")})
+                            # Ook de munt per veld: bij Degiro staat ③ vaak al in
+                            # EUR terwijl ① en ② in USD staan.
+                            _sf = dividend_chain_fields(_src)
+                            _pre["curs"] = {K: _sf[k][1] for K, k in
+                                            (("A", "a"), ("B", "b"), ("C", "c"), ("D", "d"))}
                             _cb = {"gross_before": "① Bruto vóór bronbelasting",
                                    "gross_after": "③ Bruto na bronbelasting",
                                    "net": "④ Netto"}.get(_src.get("cash_basis") or "net")
@@ -589,6 +656,11 @@ def page_dividends():
 
             # Prefill (gezet door de aanvul-knop) — nonce zorgt voor verse widgets
             pre = st.session_state.pop("div_prefill", {})
+            # Munten uit de prefill (aanvullen of overnemen) vóór de widgets bestaan:
+            # een afgeleid ④ bij een ③ in EUR staat zelf ook in EUR.
+            for _k, _c in (pre.get("curs") or {}).items():
+                if _c and _c in cur_opts:
+                    st.session_state[sk(f"{_k}cur_{d_ticker}")] = _c
             rv_pct = st.number_input(
                 "🇧🇪 Roerende voorheffing (%)", min_value=0.0, max_value=100.0,
                 value=float(pre.get("rv_pct", 30.0)), step=0.5, key=dk("rvpct"),
@@ -666,20 +738,35 @@ def page_dividends():
                 st.caption(f"📦 Keten verankerd op de aandelenuitkering: "
                            f"{'①' if is_foreign else '③'} = {d_shares:g} × {d_shareval:g} "
                            f"= {asset_cur} {_anchor:,.2f}.")
-            res = tax_mod.resolve_dividend_chain(
-                A, B, C, D,
+            res = resolve_div_chain(
+                {"a": (A, A_cur), "b": (B, B_cur), "c": (C, C_cur), "d": (D, D_cur)},
+                d_date, fx_override=(d_fx_override if d_fx_manual else None),
                 rv_rate=(rv_pct / 100.0),
                 wht_rate=(wht_pct_default / 100.0) if (is_foreign and d_kind == "dividend") else 0.0)
             rA, rB, rC, rD, rRV = res["a"], res["b"], res["c"], res["d"], res["rv"]
-            def _f(v, cur): return "—" if v is None else f"{cur} {v:,.2f}"
+            rcur = res["cur"]
+            def _f(k):
+                v = res.get(k)
+                return "—" if v is None else f"{rcur.get(k) or ''} {v:,.2f}"
             st.markdown(
-                f"**Afgeleide keten:** ① {_f(rA, A_cur)}  →  ② bronbelasting {_f(rB, B_cur)}  →  "
-                f"③ {_f(rC, C_cur)}  →  🇧🇪 RV {_f(rRV, C_cur)}  →  ④ netto {_f(rD, D_cur)}")
+                f"**Afgeleide keten:** ① {_f('a')}  →  ② bronbelasting {_f('b')}  →  "
+                f"③ {_f('c')}  →  🇧🇪 RV {_f('rv')}  →  ④ netto {_f('d')}")
+            if res["error"]:
+                st.error("⚠️ " + res["error"])
+            elif res["mixed"]:
+                _X = res["foreign_cur"]
+                _src_txt = {"eigen": "je eigen koers",
+                            "afgeleid": "de koers die je broker gebruikte, afgeleid uit je bedragen",
+                            "markt": "de marktkoers van die dag"}[res["fx_source"]]
+                st.caption(f"💱 Gemengde munten ({_X} en EUR): de keten is in EUR "
+                           f"nagerekend met {_src_txt}: 1 {_X} = {res['fx']:.6g} EUR.")
+            for _w in res["warnings"]:
+                st.warning("⚠️ " + _w)
 
             # Omgekeerde controle (④ → ③ → ② → ①) met tolerantie voor afronding
             filled = [v for v in (A, B, C, D) if v is not None]
             if len(filled) >= 2:
-                issues = tax_mod.verify_dividend_chain(rA, rB, rC, rD, tol=0.02)
+                issues = res["issues"]
                 if issues:
                     for i in issues:
                         st.warning("⚠️ Controle (④→③→②→①): " + i)
@@ -692,6 +779,8 @@ def page_dividends():
                                "zodat je ze kunt nakijken en zo nodig aanpassen vóór het opslaan."):
                 st.session_state["div_prefill"] = {
                     "A": rA, "B": rB, "C": rC, "D": rD, "rv_pct": rv_pct,
+                    "curs": {"A": rcur.get("a"), "B": rcur.get("b"),
+                             "C": rcur.get("c"), "D": rcur.get("d")},
                     "cash_basis": st.session_state.get(sk("cashbasis"), "④ Netto"),
                 }
                 st.session_state["div_amt_nonce"] = dn + 1
@@ -713,57 +802,42 @@ def page_dividends():
                          "gekozen worden.")
 
             if st.button("✅ Dividend toevoegen", type="primary", key=dk("d_submit")):
-                # EUR per veld (elk in zijn eigen munt op de dividenddatum). Een eigen
-                # brokerkoers geldt enkel voor de munt waarvoor je ze ingaf.
-                def to_eur(v, cur):
-                    if v is None: return None
-                    _ov = d_fx_override if (d_fx_manual and cur in _fx_curs) else None
-                    return compute_eur(v, cur, d_date, _ov)[1]
-                a_eur = to_eur(rA, A_cur); b_eur = to_eur(rB, B_cur)
-                c_eur = to_eur(rC, C_cur); d_eur = to_eur(rD, D_cur)
-                gross_eur = a_eur if a_eur is not None else (c_eur if c_eur is not None else d_eur)
-                net_eur   = d_eur if d_eur is not None else (c_eur if c_eur is not None else
-                            (a_eur - b_eur if (a_eur is not None and b_eur is not None) else None))
+                if d_stock:
+                    _cbk = "none"
+                elif cash_choice.startswith("①"):
+                    _cbk = "gross_before"
+                elif cash_choice.startswith("③"):
+                    _cbk = "gross_after"
+                else:
+                    _cbk = "net"
+                cols = None if res["error"] else dividend_amount_columns(res, _cbk)
                 if d_stock and (not d_shares or not d_shareval):
                     st.error("Vul het aantal toegekende stukken én de waarde per stuk in.")
-                elif gross_eur is None or net_eur is None:
+                elif res["error"]:
+                    st.error(res["error"])
+                elif cols is None:
                     st.error("Geef minstens een bruto- én een nettowaarde in (of voldoende velden om ze te berekenen).")
                 else:
-                    wh_eur = max(0.0, gross_eur - net_eur)
-                    # Cash-boeking op basis van het gekozen veld
-                    if d_stock:
-                        cash_basis, cash_eur_v = "none", 0.0
-                    elif cash_choice.startswith("①"):
-                        cash_basis, cash_eur_v = "gross_before", (a_eur if a_eur is not None else net_eur)
-                    elif cash_choice.startswith("③"):
-                        cash_basis, cash_eur_v = "gross_after", (c_eur if c_eur is not None else net_eur)
-                    else:
-                        cash_basis, cash_eur_v = "net", net_eur
-                    # Native rollup (voor weergave/compat): primair veld = ① of ③ of ④
-                    prim_v, prim_cur = ((rA, A_cur) if rA is not None else
-                                        (rC, C_cur) if rC is not None else (rD, D_cur))
-                    _ov = d_fx_override if (d_fx_manual and prim_cur in _fx_curs) else None
-                    fx_prim = compute_eur(prim_v, prim_cur, d_date, _ov)[0] or 1.0
-                    wh_native = round(wh_eur / fx_prim, 2)
-                    details = {
-                        "gross_before_wht": rA, "gross_before_wht_cur": A_cur if rA is not None else None,
-                        "foreign_wht_amt":  rB, "foreign_wht_cur":      B_cur if rB is not None else None,
-                        "gross_after_wht":  rC, "gross_after_wht_cur":  C_cur if rC is not None else None,
-                        "belgian_rv_amt":   rRV,
-                        "net_received":     rD, "net_received_cur":     D_cur if rD is not None else None,
-                        "net_eur":          net_eur,
-                        "cash_basis":       cash_basis,
-                        "cash_eur":         cash_eur_v,
-                        "kind":             d_kind,
-                    }
+                    net_eur = cols["net_eur"]
+                    # Elk veld in zijn eigen munt, EUR-bedragen en cash-boeking: één
+                    # gedeelde functie (ook voor de tabel en de herberekening).
+                    details = {k: cols[k] for k in (
+                        "gross_before_wht", "gross_before_wht_cur", "foreign_wht_amt",
+                        "foreign_wht_cur", "gross_after_wht", "gross_after_wht_cur",
+                        "belgian_rv_amt", "net_received", "net_received_cur",
+                        "net_eur", "cash_basis", "cash_eur")}
+                    details["kind"] = d_kind
+                    _own = res["fx_source"] == "eigen"
                     _div_kwargs = dict(
-                        ticker=d_ticker, date=str(d_date), gross_amount=prim_v,
-                        withholding_tax=wh_native, currency=prim_cur, notes=notes or None,
-                        fx_rate=fx_prim, gross_eur=gross_eur, withholding_eur=wh_eur,
-                        foreign_wht_withheld=1 if (rB and rB > 0) else 0,
-                        belgian_rv_withheld=db.rv_withheld_from_cash(cash_basis, rRV),
+                        ticker=d_ticker, date=str(d_date), gross_amount=cols["gross_amount"],
+                        withholding_tax=cols["withholding_tax"], currency=cols["currency"],
+                        notes=notes or None,
+                        fx_rate=cols["fx_rate"], gross_eur=cols["gross_eur"],
+                        withholding_eur=cols["withholding_eur"],
+                        foreign_wht_withheld=cols["foreign_wht_withheld"],
+                        belgian_rv_withheld=db.rv_withheld_from_cash(_cbk, rRV),
                         account=d_account, details=details,
-                        fx_manual=int(bool(_ov)))
+                        fx_manual=int(_own))
                     if d_stock:
                         details["paid_in_shares"] = 1
                         details["shares_received"] = float(d_shares)
@@ -802,6 +876,8 @@ def page_dividends():
             year=int(f_year) if f_year != "Alle" else None,
             account=(f_acct if f_acct != "Alle rekeningen" else None))
 
+        for _n in st.session_state.pop("div_save_notes", None) or []:
+            st.warning("⚠️ Opgeslagen, maar kijk dit na — " + _n)
         if not divs:
             st.info("Geen dividenden gevonden.")
             return
@@ -846,20 +922,27 @@ def page_dividends():
         KIND_KEY  = {v: k for k, v in KIND_LBL.items()}
         accounts_all = db.get_accounts()
         rows = []
+        # De bedragen ①-④ en de RV staan elk met hun EIGEN munt in de cel
+        # ("8.45 USD", "6.64 EUR"): een lijn kan ① en ② in USD hebben en ③ en ④ in
+        # EUR. Eén kolom 'Munt' voor de hele lijn deed alsof alles in dezelfde munt
+        # stond — en bij opslaan werden alle velden ook effectief in die munt gezet.
         for d in divs:
+            _f = dividend_chain_fields(d)
+            _net = d.get("net_received")
+            if _net is None:
+                _net = round(d["gross_amount"] - d["withholding_tax"], 2)
             rows.append({
                 "ID":       d["id"],
                 "Datum":    d["date"][:10],
                 "Activum":  asset_label(d["ticker"], names_map),
                 "Soort":    KIND_LBL.get(d.get("kind") or "dividend", "Dividend"),
                 "Rekening": d.get("account") or db.DEFAULT_ACCOUNT,
-                "① Bruto":  d.get("gross_before_wht"),
-                "② Bronbel.": d.get("foreign_wht_amt"),
-                "③ Na bronbel.": d.get("gross_after_wht"),
-                "🇧🇪 RV":   d.get("belgian_rv_amt"),
-                "④ Netto":  d.get("net_received") if d.get("net_received") is not None
-                            else round(d["gross_amount"] - d["withholding_tax"], 2),
-                "Munt":     d.get("net_received_cur") or d.get("gross_before_wht_cur") or d["currency"],
+                "① Bruto":  _amt_txt(d.get("gross_before_wht"), _f["a"][1]),
+                "② Bronbel.": _amt_txt(d.get("foreign_wht_amt"), _f["b"][1]),
+                "③ Na bronbel.": _amt_txt(d.get("gross_after_wht"), _f["c"][1]),
+                "🇧🇪 RV":   _amt_txt(d.get("belgian_rv_amt"),
+                                     db.dividend_field_cur(d, "belgian_rv_amt")),
+                "④ Netto":  _amt_txt(_net, _f["d"][1]),
                 "FX-koers": round(float(d.get("fx_rate") or 1.0), 6),
                 "FX eigen": bool(d.get("fx_manual")),
                 "Cash":     CASH_LBL.get(d.get("cash_basis") or "net", "④ Netto"),
@@ -869,7 +952,11 @@ def page_dividends():
                 "Notities": d.get("notes") or "",
             })
         cc = st.column_config
-        CUR_OPTS = ["EUR", "USD", "GBP", "CHF"]
+        CUR_OPTS = sorted({"EUR", "USD", "GBP", "CHF"}
+                          | {(a.get("currency") or "EUR").upper() for a in a_by_tk.values()}
+                          | {(d.get("currency") or "EUR").upper() for d in divs})
+        _amt_help = (" Typ het bedrag met zijn munt, bv. `8.45 USD` of `6,64 EUR`. "
+                     "Zonder munt blijft de munt van de cel behouden.")
         edited = st.data_editor(
             pd.DataFrame(rows), width="stretch", hide_index=True, key="div_editor",
             num_rows="fixed",
@@ -882,26 +969,32 @@ def page_dividends():
                                                     help="Dividend telt mee voor de 833-vrijstelling; "
                                                          "interest en securities lending niet."),
                 "Rekening":      cc.SelectboxColumn(options=accounts_all),
-                "① Bruto":       cc.NumberColumn(min_value=0.0, format="%.10g",
-                                                 help="Bruto vóór buitenlandse bronbelasting (enkel buitenlandse aandelen)."),
-                "② Bronbel.":    cc.NumberColumn(min_value=0.0, format="%.10g",
-                                                 help="Laat leeg om automatisch te berekenen uit het land."),
-                "③ Na bronbel.": cc.NumberColumn(min_value=0.0, format="%.10g",
-                                                 help="Grondslag Belgische RV. Voor Belgische aandelen begin je hier."),
-                "🇧🇪 RV":        cc.NumberColumn(disabled=True, format="%.10g",
-                                                 help="Belgische roerende voorheffing (berekend)."),
-                "④ Netto":       cc.NumberColumn(min_value=0.0, format="%.10g",
-                                                 help="Laat leeg om automatisch te berekenen (③ × (1 − RV%))."),
-                "Munt":          cc.SelectboxColumn(options=CUR_OPTS),
+                "① Bruto":       cc.TextColumn(
+                    help="Bruto vóór buitenlandse bronbelasting (enkel buitenlandse aandelen)."
+                         + _amt_help),
+                "② Bronbel.":    cc.TextColumn(
+                    help="Laat leeg om automatisch te berekenen uit het land." + _amt_help),
+                "③ Na bronbel.": cc.TextColumn(
+                    help="Grondslag Belgische RV. Voor Belgische aandelen begin je hier. "
+                         "Rekende je broker zelf om naar EUR, typ dan het EUR-bedrag: de "
+                         "app leidt er de koers van je broker uit af." + _amt_help),
+                "🇧🇪 RV":        cc.TextColumn(disabled=True,
+                                               help="Belgische roerende voorheffing (berekend, "
+                                                    "in de munt van ③)."),
+                "④ Netto":       cc.TextColumn(
+                    help="Laat leeg om automatisch te berekenen (③ × (1 − RV%))." + _amt_help),
                 "FX-koers":      cc.NumberColumn(
                     format="%.10g",
-                    help="1 eenheid van de munt in EUR. Vink 'FX eigen' aan om je EIGEN "
-                         "koers (die van je broker) te bewaren; ze wordt dan nooit "
-                         "overschreven door een herberekening met de marktkoers."),
+                    help="1 eenheid van de vreemde munt van deze lijn in EUR. Staan ① en ② in "
+                         "vreemde munt en ③ in EUR, dan is dit de koers die je broker "
+                         "gebruikte (③ ÷ (① − ②)). Vink 'FX eigen' aan om je EIGEN koers "
+                         "te bewaren; ze wordt dan nooit overschreven door een herberekening "
+                         "met de marktkoers."),
                 "FX eigen":      cc.CheckboxColumn(
                     help="Aan = de koers hiernaast is JOUW koers en blijft voorgoed bij deze "
                          "lijn. Pas je de koers aan, dan wordt dit vinkje automatisch gezet. "
-                         "Vink af om weer met de historische marktkoers te rekenen."),
+                         "Vink af om weer met de historische marktkoers (of de uit je "
+                         "bedragen afgeleide brokerkoers) te rekenen."),
                 "Cash":          cc.SelectboxColumn(options=list(CASH_LBL.values()),
                                                     help="Welk veld naar het cash-grootboek gaat."),
                 "🇧🇪 RV ingeh.": cc.CheckboxColumn(
@@ -921,49 +1014,62 @@ def page_dividends():
                          "laten herberekenen."),
                 "Notities":      cc.TextColumn(),
             })
-        st.caption("✏️ Bewerk rechtstreeks in de tabel. Laat ② en ④ leeg om ze automatisch te laten "
-                   "berekenen (bronbelasting uit het land van het activum, RV uit de instellingen). "
-                   "De keten, RV, EUR-bedragen en cash-boeking worden bij het opslaan herberekend en gecontroleerd.")
+        st.caption("✏️ Bewerk rechtstreeks in de tabel. Elk bedrag staat met zijn eigen munt "
+                   "(bv. `8.45 USD`); typ je een bedrag zonder munt, dan blijft de munt van de "
+                   "cel behouden. Laat ② en ④ leeg om ze automatisch te laten berekenen "
+                   "(bronbelasting uit het land van het activum, RV uit de instellingen). "
+                   "De keten, RV, EUR-bedragen en cash-boeking worden bij het opslaan "
+                   "herberekend en gecontroleerd.")
 
         _rvrate = float(db.get_setting("withholding_tax_rate", "0.30"))
+        _AMT_COLS = (("a", "① Bruto"), ("b", "② Bronbel."), ("c", "③ Na bronbel."),
+                     ("d", "④ Netto"))
         if st.button("💾 Wijzigingen opslaan", type="primary", key="div_save_inline"):
-            n_upd, problems = 0, []
+            n_upd, problems, notes_out = 0, [], []
             try:
                 for i, d in enumerate(divs):
                     r = edited.iloc[i]
                     orig = rows[i]
-                    if all(r[k] == orig[k] or (pd.isna(r[k]) and orig[k] is None)
-                           for k in ("Datum", "Soort", "Rekening", "① Bruto", "② Bronbel.", "③ Na bronbel.",
-                                     "④ Netto", "Munt", "Cash", "🇧🇪 RV ingeh.", "Notities",
-                                     "🔒 Handmatig", "FX-koers", "FX eigen")):
+                    if all(_cell_eq(r[k] if r[k] != "" else None,
+                                    orig[k] if orig[k] != "" else None)
+                           for k in ("Datum", "Soort", "Rekening", "① Bruto", "② Bronbel.",
+                                     "③ Na bronbel.", "④ Netto", "Cash", "🇧🇪 RV ingeh.",
+                                     "Notities", "🔒 Handmatig", "FX-koers", "FX eigen")):
                         continue
                     nd = _date_or_none(str(r["Datum"]))
                     if nd is None:
                         problems.append(f"#{d['id']}: datum '{r['Datum']}' ongeldig (JJJJ-MM-DD).")
                         continue
-                    def _num(v):
+                    # Bedragen met hun munt uit de cellen lezen
+                    stored = dividend_chain_fields(d)
+                    fields, bad = {}, None
+                    for k, col in _AMT_COLS:
                         try:
-                            return None if v is None or pd.isna(v) else float(v)
-                        except (TypeError, ValueError):
-                            return None
-                    nA, nB = _num(r["① Bruto"]), _num(r["② Bronbel."])
-                    nC, nD = _num(r["③ Na bronbel."]), _num(r["④ Netto"])
-                    ncur   = str(r["Munt"]) if r["Munt"] in CUR_OPTS else (d.get("currency") or "EUR")
+                            v, c = _parse_amt(r[col], stored[k][1])
+                        except ValueError as exc:
+                            bad = f"{col}: {exc}"
+                            break
+                        if c not in CUR_OPTS:
+                            bad = f"{col}: onbekende munt '{c}'"
+                            break
+                        fields[k] = (v, c)
+                    if bad:
+                        problems.append(f"#{d['id']}: {bad} — niet opgeslagen.")
+                        continue
                     kind   = KIND_KEY.get(str(r["Soort"]), "dividend")
                     # Tarieven toepassen: bronbelasting uit het land, RV uit de instellingen
                     ctry = (a_by_tk.get(d["ticker"], {}).get("country") or "BE").upper()
                     _wht = (tax_mod.get_wht_rate(ctry, tax_mod.year_of(d["date"]))
                             if (kind == "dividend" and ctry != "BE") else 0.0)
-                    res = tax_mod.resolve_dividend_chain(nA, nB, nC, nD, rv_rate=_rvrate, wht_rate=_wht)
-                    rA, rB, rC, rD, rRV = res["a"], res["b"], res["c"], res["d"], res["rv"]
 
                     # ── Wisselkoers ──────────────────────────────────────────
                     # Zelf ingevulde koers (of 'FX eigen' aangevinkt) = die van je broker:
                     # die blijft bij de lijn en wordt nooit door de marktkoers vervangen.
+                    _foreign = {c for v, c in fields.values() if v is not None and c != "EUR"}
                     fx_edited = not _cell_eq(r["FX-koers"], orig["FX-koers"])
                     fx_man = int(bool(r["FX eigen"]) or fx_edited)
                     fx_ov = None
-                    if fx_man and ncur != "EUR":
+                    if fx_man and _foreign:
                         try:
                             fx_ov = float(r["FX-koers"])
                         except (TypeError, ValueError):
@@ -972,31 +1078,29 @@ def page_dividends():
                             problems.append(f"#{d['id']}: 'FX eigen' staat aan maar de FX-koers "
                                             "is leeg of 0.")
                             continue
-                    if ncur == "EUR":
+                    if not _foreign:
                         fx_man, fx_ov = 0, None
 
-                    def _te(v):
-                        return None if v is None else compute_eur(v, ncur, nd, fx_ov)[1]
-                    a_eur, c_eur, d_eur = _te(rA), _te(rC), _te(rD)
-                    gross_eur = a_eur if a_eur is not None else (c_eur if c_eur is not None else d_eur)
-                    net_eur   = d_eur if d_eur is not None else c_eur
-                    if gross_eur is None or net_eur is None:
-                        problems.append(f"#{d['id']}: minstens een bruto- en nettowaarde nodig.")
+                    res = resolve_div_chain(fields, nd, fx_override=fx_ov,
+                                            rv_rate=_rvrate, wht_rate=_wht)
+                    if res["error"]:
+                        problems.append(f"#{d['id']}: {res['error']} — niet opgeslagen.")
                         continue
-                    issues = tax_mod.verify_dividend_chain(rA, rB, rC, rD, tol=0.02)
-                    if issues:
-                        problems.append(f"#{d['id']}: " + "; ".join(issues) + " — niet opgeslagen.")
+                    if res["issues"]:
+                        _hint = (" Bij gemengde munten volgt de koers anders uit je bedragen: "
+                                 "vink 'FX eigen' af, of pas ③ aan."
+                                 if (res["mixed"] and res["fx_source"] == "eigen") else "")
+                        problems.append(f"#{d['id']}: " + "; ".join(res["issues"])
+                                        + " — niet opgeslagen." + _hint)
                         continue
                     cbk = CASH_KEY.get(str(r["Cash"]), "net")
-                    if cbk == "none":
-                        # Uitkering in aandelen: nooit cash boeken (0.0 is falsy, dus geen
-                        # 'or'-terugval gebruiken — die zou het netto stilzwijgend invullen).
-                        cash_eur_v = 0.0
-                    else:
-                        cash_eur_v = {"gross_before": a_eur, "gross_after": c_eur, "net": net_eur}.get(cbk)
-                        if cash_eur_v is None:
-                            cash_eur_v = net_eur
-                    wh_eur = max(0.0, gross_eur - net_eur)
+                    cols = dividend_amount_columns(res, cbk)
+                    if cols is None:
+                        problems.append(f"#{d['id']}: minstens een bruto- en nettowaarde nodig.")
+                        continue
+                    for _w in res["warnings"]:
+                        notes_out.append(f"#{d['id']}: {_w}")
+                    rRV = res["rv"]
                     # Is er ECHT Belgische RV ingehouden? Standaard uit de cash-boeking;
                     # heb je het vinkje zelf omgezet, dan telt jouw keuze. Zonder RV in
                     # de keten kan het vinkje niet aan staan — er is dan niets om in te
@@ -1008,30 +1112,21 @@ def page_dividends():
                                    else 0)
                     else:
                         rv_flag = db.rv_withheld_from_cash(cbk, rRV)
-                    prim_v = rA if rA is not None else (rC if rC is not None else rD)
-                    fx_prim = fx_ov or (compute_eur(prim_v, ncur, nd)[0] or 1.0)
+                    _amt_changed = any(
+                        not _cell_eq(fields[k][0], stored[k][0])
+                        or (fields[k][0] is not None and fields[k][1] != stored[k][1])
+                        for k, _ in _AMT_COLS)
                     db.update_dividend(
                         d["id"], date=str(nd), account=str(r["Rekening"]),
                         notes=(str(r["Notities"]) or None) if not pd.isna(r["Notities"]) else None,
-                        currency=ncur, gross_amount=prim_v,
-                        withholding_tax=round(wh_eur / fx_prim, 2), fx_rate=fx_prim,
+                        **cols,
                         fx_manual=fx_man,
-                        gross_eur=gross_eur, withholding_eur=wh_eur, net_eur=net_eur,
-                        foreign_wht_withheld=1 if (rB and rB > 0) else 0,
-                        belgian_rv_withheld=rv_flag,
-                        gross_before_wht=rA, gross_before_wht_cur=ncur if rA is not None else None,
-                        foreign_wht_amt=rB, foreign_wht_cur=ncur if rB is not None else None,
-                        gross_after_wht=rC, gross_after_wht_cur=ncur if rC is not None else None,
-                        belgian_rv_amt=rRV, net_received=rD,
-                        net_received_cur=ncur if rD is not None else None,
-                        cash_basis=cbk, cash_eur=cash_eur_v, kind=kind,
+                        belgian_rv_withheld=rv_flag, kind=kind,
                         # Bedragen zelf aangepast? Dan is dit een HANDMATIGE CORRECTIE en
                         # laat de knop 'keten herberekenen' deze lijn voortaan met rust.
                         # (Enkel de datum/rekening/notities wijzigen telt niet als correctie.)
-                        manual_override=1 if (_rv_flag_edited or any(
-                            not _cell_eq(r[k], orig[k])
-                            for k in ("① Bruto", "② Bronbel.", "③ Na bronbel.", "④ Netto")
-                        )) else (1 if bool(r["🔒 Handmatig"]) else 0))
+                        manual_override=1 if (_rv_flag_edited or _amt_changed)
+                        else (1 if bool(r["🔒 Handmatig"]) else 0))
                     n_upd += 1
             except Exception as exc:
                 problems.append(f"Onverwachte fout: {exc}")
@@ -1039,6 +1134,8 @@ def page_dividends():
                 st.warning("⚠️ " + p)
             if n_upd:
                 clear_cache()
+                # Waarschuwingen (geen fouten) overleven de herlading
+                st.session_state["div_save_notes"] = notes_out
                 st.success(f"✅ {n_upd} lijn(en) bijgewerkt.")
                 st.rerun()
             elif not problems:
@@ -1054,7 +1151,10 @@ def page_dividends():
                    "aangeraakt** — je ziet hieronder eerst wat er precies zou wijzigen.  \n"
                    "💱 **Lijnen met een eigen wisselkoers behouden jouw koers**: enkel de "
                    "bedragen en hun EUR-tegenwaarde worden herrekend, de koers zelf blijft "
-                   "staan zoals je broker ze afrekende.")
+                   "staan zoals je broker ze afrekende.  \n"
+                   "🔀 **Lijnen met gemengde munten** (bv. ① en ② in USD, ③ in EUR) houden "
+                   "①-③ zoals ingevoerd — ③ in EUR is wat je broker werkelijk crediteerde. "
+                   "Enkel ④, de RV en de EUR-bedragen worden herrekend.")
 
         _n_manual = sum(1 for d in divs
                         if d.get("manual_override") and (d.get("kind") or "dividend") == "dividend")
@@ -1086,17 +1186,13 @@ def page_dividends():
                 "Datum":     c["datum"],
                 "Activum":   asset_label(c["ticker"], names_map),
                 "Land/jaar": f"{c['land']} {c['jaar']} ({c['wht_pct']:g}%)",
-                "② Bronbel. nu":  c["oud_wht"],
-                "② wordt":        c["nieuw_wht"],
-                "④ Netto nu":     c["oud_netto"],
-                "④ wordt":        c["nieuw_netto"],
+                "② Bronbel. nu":  _amt_txt(c["oud_wht"], c["oud_wht_cur"]),
+                "② wordt":        _amt_txt(c["nieuw_wht"], c["nieuw_wht_cur"]),
+                "④ Netto nu":     _amt_txt(c["oud_netto"], c["oud_netto_cur"]),
+                "④ wordt":        _amt_txt(c["nieuw_netto"], c["nieuw_netto_cur"]),
                 "Δ netto €":      (c["nieuw_netto_eur"] or 0) - (c["oud_netto_eur"] or 0),
             } for c in _preview]), width="stretch", hide_index=True, column_config={
                 "ID":            st.column_config.NumberColumn(format="%d", width="small"),
-                "② Bronbel. nu": st.column_config.NumberColumn(format="%.10g"),
-                "② wordt":       st.column_config.NumberColumn(format="%.10g"),
-                "④ Netto nu":    st.column_config.NumberColumn(format="%.10g"),
-                "④ wordt":       st.column_config.NumberColumn(format="%.10g"),
                 "Δ netto €":     st.column_config.NumberColumn(format="€ %+.10g"),
             })
             _neigen = sum(1 for c in _preview if c.get("eigen_fx"))

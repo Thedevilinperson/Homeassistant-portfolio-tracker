@@ -19,6 +19,84 @@ from views.common import (
 logger = logging.getLogger("app.tax")
 
 
+_TYPE_LBL = {"stock": "Aandeel", "etf": "ETF/fonds", "bond": "Obligatie", "—": "Niet gekoppeld"}
+_KIND_LBL = {"interest": "Interest", "securities_lending": "Securities lending"}
+
+
+def _regime_table(yd: dict, ben: dict, year: int):
+    """Per dividend: onder welk stelsel valt het in de personenbelasting?
+
+    De lijnen en hun verdeling over de vrijstellingskorf komen rechtstreeks uit
+    tax_mod.dividend_tax_benefit — dezelfde records waaruit de bedragen hierboven en
+    op de Aangifte-pagina berekend worden. Er wordt hier dus niets herberekend."""
+    lns = sorted(yd.get("lines") or [], key=lambda l: (l["date"], l["id"] or 0))
+    if not lns:
+        return
+    st.markdown(f"##### 📑 Onderworpen dividenden {year} en hun stelsel")
+    rv_pct = ben["rv_rate"] * 100
+
+    # Samenvatting per stelsel
+    agg: dict[str, dict] = {}
+    for l in lns:
+        g = agg.setdefault(l["regime"], {"Stelsel": l["regime"], "Lijnen": 0,
+                                         "Grondslag €": 0.0, "Belg. RV ingeh. €": 0.0,
+                                         "In korf €": 0.0, "Terug te vorderen €": 0.0,
+                                         "Zelf aan te geven €": 0.0,
+                                         f"Verschuldigd {rv_pct:g}% €": 0.0})
+        g["Lijnen"] += 1
+        g["Grondslag €"] += l["base_eur"]
+        g["Belg. RV ingeh. €"] += l["be_rv_eur"]
+        g["In korf €"] += l["in_basket_eur"]
+        g["Terug te vorderen €"] += l["reclaim_eur"]
+        g["Zelf aan te geven €"] += l["to_declare_eur"]
+        g[f"Verschuldigd {rv_pct:g}% €"] += l["tax_due_eur"]
+    _money = {k: st.column_config.NumberColumn(format="€ %.2f")
+              for k in ("Grondslag €", "Belg. RV ingeh. €", "In korf €",
+                        "Terug te vorderen €", "Zelf aan te geven €",
+                        f"Verschuldigd {rv_pct:g}% €", "Bruto €", "Buitenl. bronb. €",
+                        "FBB €")}
+    show_df(pd.DataFrame([{k: (round(v, 2) if isinstance(v, float) else v)
+                           for k, v in g.items()} for g in agg.values()]),
+            width="stretch", hide_index=True, column_config=_money)
+
+    with st.expander(f"Per dividend ({len(lns)} lijnen)", expanded=len(lns) <= 15):
+        rows = []
+        for l in lns:
+            typ = _KIND_LBL.get(l["kind"]) or _TYPE_LBL.get(l["asset_type"], l["asset_type"])
+            if l["kind"] == "dividend" and l["asset_type"] != "stock" and l["counts_stock"]:
+                typ += " (telt als aandeel)"
+            row = {
+                "Datum": l["date"],
+                "Naam": l["name"],
+                "Rekening": l["account"],
+                "Land": l["country"],
+                "Type": typ,
+                "Bruto €": round(l["gross_eur"], 2),
+                "Buitenl. bronb. €": round(l["foreign_wht_eur"], 2),
+                "Grondslag €": round(l["base_eur"], 2),
+                "Belg. RV ingeh. €": round(l["be_rv_eur"], 2),
+                "Stelsel": l["regime"],
+                "In korf €": round(l["in_basket_eur"], 2),
+                "Terug te vorderen €": round(l["reclaim_eur"], 2),
+                "Zelf aan te geven €": round(l["to_declare_eur"], 2),
+                f"Verschuldigd {rv_pct:g}% €": round(l["tax_due_eur"], 2),
+            }
+            if ben["fbb_enabled"]:
+                row["FBB €"] = round(l["fbb_eur"], 2)
+            rows.append(row)
+        show_df(pd.DataFrame(rows), width="stretch", hide_index=True, column_config=_money)
+    st.caption(
+        "**Grondslag** = het dividend na buitenlandse bronbelasting, in EUR — het bedrag "
+        "waarop de Belgische belasting slaat. **In korf**: het deel dat binnen de "
+        f"vrijstelling van {eur(ben['cap_amount'])} valt; de korf wordt gevuld met de "
+        "dividenden van gewone aandelen waarop RV werd ingehouden, hoogste RV-tarief eerst. "
+        "**RV bevrijdend**: de ingehouden voorheffing is de eindbelasting, je hoeft niets "
+        "aan te geven. **Zelf aan te geven**: er werd geen Belgische voorheffing "
+        f"ingehouden (bv. bruto uitbetaald door een buitenlandse broker), dus {rv_pct:g}% "
+        "is via de aangifte verschuldigd. Of de vrijstelling ook voor zulke dividenden "
+        "kan gelden (art. 21, 14° WIB), is betwiste materie — vraag het je boekhouder.")
+
+
 # ── PAGINA: Belgische belasting ────────────────────────────────────────────────
 
 def page_tax():
@@ -231,5 +309,7 @@ def page_tax():
                          "goederen' om de korf te verdubbelen.")
         for ln in lines:
             st.markdown("- " + ln)
+
+        _regime_table(yd, ben, sel_year)
         st.caption("ℹ️ Vermeld in de aangifte de **ingehouden roerende voorheffing** (niet het dividendbedrag) "
                    "onder de codes **1437/2437**. Dit is een schatting; bewaar je rekeninguittreksels als bewijs.")

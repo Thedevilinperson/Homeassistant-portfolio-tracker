@@ -2,6 +2,65 @@
 
 Alle noemenswaardige wijzigingen aan de Portfolio Tracker add-on.
 
+## 1.8.22
+### 💱 Dividenden met vreemde munt én EUR in dezelfde keten
+
+**Aanleiding.** Een IBM-dividend bij Degiro: ① bruto en ② bronbelasting in USD, ③ (wat
+op de rekening kwam) al in EUR. Elk veld had zijn eigen munt, maar de rest van de app
+deed alsof de hele lijn in één munt stond:
+
+- de tabel bij 💰 Dividenden → Overzicht had één kolom *Munt* voor de hele lijn
+  (8,45 en 1,27 leken euro), en bij het opslaan vanuit die tabel werden alle velden
+  ook effectief in die ene munt gezet;
+- de aangifte rekende ③ niet uit ③ zelf maar als ① − ② tegen de marktkoers
+  (6,18 i.p.v. 6,64), en zette ② altijd om met de koers van de lijn, ook als ② al in
+  EUR stond;
+- de keten rekende velden in verschillende munten rechtstreeks tegen elkaar
+  (USD min EUR), waardoor een RV en een netto ontstonden die nergens op sloegen.
+
+**Wat er veranderd is**
+
+- Nieuwe centrale functie `belgian_tax.resolve_dividend_chain_fx`: lost de keten op
+  met een munt per veld. In één munt verandert er niets. Bij vreemde munt én EUR wordt
+  in EUR gerekend, met als koers (in volgorde) je eigen koers, de koers die je broker
+  gebruikte — afgeleid uit je bedragen als ③ ÷ (① − ②) — of de marktkoers. Afgeleide
+  velden krijgen een logische munt (④ volgt ③); de Belgische RV staat altijd in de
+  munt van ③. Het invoerformulier, de tabel, de herberekening en de EUR-backfill
+  gebruiken nu allemaal deze functie en `dividend_amount_columns`, i.p.v. elk hun
+  eigen kopie.
+- `database.dividend_field_eur`: EUR-tegenwaarde van één veld in zijn eigen munt.
+  `dividend_rv_split` (aangifte, belastingpagina, dashboard) gebruikt die: ③ in de
+  aangifte is nu ③ zelf.
+- 💰 Dividenden → Overzicht: elk bedrag staat met zijn munt in de cel (`8.45 USD`,
+  `6.64 EUR`); de kolom *Munt* is weg. Bewerken kan met of zonder munt (`6,64 EUR`,
+  `€ 6,64`, `USD 8.45`; zonder munt blijft die van de cel). Ook de voorbeeldtabel van
+  de herberekening toont de munten.
+- Twee nieuwe waarschuwingen (niet blokkerend): de afgeleide brokerkoers wijkt meer
+  dan 3% af van de marktkoers, en de RV die uit ③ en ④ volgt wijkt af van het
+  RV-tarief (typisch een ④ die bleef staan nadat ③ wijzigde).
+- Herberekening: bij een lijn met gemengde munten blijven ①-③ zoals ingevoerd (③ in
+  EUR is wat je broker crediteerde); enkel ④, de RV en de EUR-bedragen volgen.
+- "Overnemen van een eerder dividend" neemt nu ook de munt per veld over.
+- EUR-backfill valt niet langer stilzwijgend terug op koers 1,0 als er geen koers is:
+  de lijn wordt dan overgeslagen en gelogd.
+
+### 📑 Belgische belasting: onderworpen dividenden en hun stelsel
+
+- Nieuwe tabel op 🧾 Belgische Belasting: per dividend van het jaar het stelsel
+  (vrijstelling gewone aandelen, deels vrijgesteld, RV bevrijdend, zelf aan te
+  geven), de grondslag, het deel in de vrijstellingskorf, de terug te vorderen RV en
+  wat zelf aan te geven is — plus een samenvatting per stelsel.
+- `dividend_tax_benefit` houdt daarvoor één record per lijn bij; de totalen komen uit
+  dezelfde records. De korf wordt gevuld met het hoogste RV-tarief eerst. Per lijn is
+  de terug te vorderen RV het deel van de ingehouden RV dat op het vrijgestelde stuk
+  slaat. Bij 30% is dat exact wat de app al rekende; bij een lager tarief (bv.
+  VVPR-bis 15%) wordt niet langer meer teruggevraagd dan er op dat stuk werkelijk
+  werd ingehouden.
+
+Geen databasemigratie: bestaande lijnen tonen meteen de juiste ③ in de aangifte. Een
+④ die nog met de oude rekenwijze werd bepaald, zet je recht met 🔄 Keten
+herberekenen of door ④ in de tabel leeg te maken en op te slaan.
+
 ## 1.8.21
 ### 🛠️ NumPy 2, Python 3.14 en geen onnodige vastzettingen meer
 
