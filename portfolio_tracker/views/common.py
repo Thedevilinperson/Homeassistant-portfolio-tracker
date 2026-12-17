@@ -639,6 +639,63 @@ def _cell_eq(a, b) -> bool:
     return str(a) == str(b)
 
 
+def dividend_chain_fields(d: dict) -> dict:
+    """De opgeslagen keten van een dividendlijn als {"a": (bedrag, munt), ...}."""
+    return {
+        "a": (d.get("gross_before_wht"), db.dividend_field_cur(d, "gross_before_wht")),
+        "b": (d.get("foreign_wht_amt"),  db.dividend_field_cur(d, "foreign_wht_amt")),
+        "c": (d.get("gross_after_wht"),  db.dividend_field_cur(d, "gross_after_wht")),
+        "d": (d.get("net_received"),     db.dividend_field_cur(d, "net_received")),
+    }
+
+
+def resolve_div_chain(fields: dict, on_date, fx_override: float | None = None,
+                      rv_rate: float | None = None, wht_rate: float | None = None) -> dict:
+    """tax_mod.resolve_dividend_chain_fx met de marktkoers van de dividenddatum."""
+    return tax_mod.resolve_dividend_chain_fx(
+        fields, rate_for=lambda c: fx_lookup(c, str(on_date)[:10])[0],
+        fx_override=fx_override, rv_rate=rv_rate, wht_rate=wht_rate)
+
+
+def dividend_amount_columns(res: dict, cash_basis: str) -> dict | None:
+    """Alle bedragkolommen van een dividendlijn uit een opgeloste keten.
+
+    Eén plek voor het formulier, de tabel, de herberekening en de EUR-backfill:
+    elk veld met zijn eigen munt, de EUR-tegenwaarden, de cash-boeking en de
+    samenvattende kolommen (gross_amount/currency/fx_rate = het hoofdveld).
+    None als er geen bruto- en nettowaarde uit de keten volgt."""
+    E, N, C = res["eur"], res, res["cur"]
+    a_eur, c_eur, d_eur = E.get("a"), E.get("c"), E.get("d")
+    gross_eur = a_eur if a_eur is not None else (c_eur if c_eur is not None else d_eur)
+    net_eur = d_eur if d_eur is not None else c_eur
+    if gross_eur is None or net_eur is None:
+        return None
+    wh_eur = max(0.0, gross_eur - net_eur)
+    if cash_basis == "none":
+        cash_eur = 0.0   # uitkering in aandelen: nooit cash (0.0 is falsy — geen 'or')
+    else:
+        cash_eur = {"gross_before": a_eur, "gross_after": c_eur, "net": net_eur}.get(cash_basis)
+        if cash_eur is None:
+            cash_eur = net_eur
+    prim = next(k for k in ("a", "c", "d") if N[k] is not None)
+    prim_cur = C[prim]
+    fx_prim = 1.0 if prim_cur == "EUR" else (res.get("fx") or 1.0)
+
+    def _c(k):
+        return C.get(k) if N[k] is not None else None
+    return {
+        "gross_amount": N[prim], "currency": prim_cur, "fx_rate": fx_prim,
+        "withholding_tax": round(wh_eur / fx_prim, 2),
+        "gross_eur": gross_eur, "withholding_eur": wh_eur, "net_eur": net_eur,
+        "cash_eur": cash_eur, "cash_basis": cash_basis,
+        "foreign_wht_withheld": 1 if (N["b"] and N["b"] > 0) else 0,
+        "gross_before_wht": N["a"], "gross_before_wht_cur": _c("a"),
+        "foreign_wht_amt": N["b"], "foreign_wht_cur": _c("b"),
+        "gross_after_wht": N["c"], "gross_after_wht_cur": _c("c"),
+        "belgian_rv_amt": N["rv"], "net_received": N["d"], "net_received_cur": _c("d"),
+    }
+
+
 def _recompute_dividend_chain(divs, rv_rate: float, include_manual: bool = False,
                               dry_run: bool = False) -> list[dict]:
     """(Her)bouw de dividendketen op vanaf ① bruto: buitenlandse bronbelasting uit het
@@ -668,15 +725,6 @@ def _recompute_dividend_chain(divs, rv_rate: float, include_manual: bool = False
             continue
         if d.get("manual_override") and not include_manual:
             continue   # handmatig gecorrigeerd -> met rust laten
-        # Anker = ① bruto vóór bronbelasting; val terug op ③ of de opgeslagen bruto.
-        A = d.get("gross_before_wht")
-        if A is None:
-            A = d.get("gross_after_wht")
-        if A is None:
-            A = d.get("gross_amount")
-        if A is None:
-            continue
-        cur  = d.get("currency") or "EUR"
         ndat = d["date"][:10]
         ctry = (a_by.get(d["ticker"], {}).get("country") or "BE").upper()
         # Tarief van het JAAR VAN HET DIVIDEND, niet van vandaag: bronbelastingen
@@ -684,36 +732,40 @@ def _recompute_dividend_chain(divs, rv_rate: float, include_manual: bool = False
         # herberekend worden.
         dyear = tax_mod.year_of(ndat)
         wht  = tax_mod.get_wht_rate(ctry, dyear) if ctry != "BE" else 0.0
-        # Volledige keten opnieuw opbouwen vanaf ① (B/C/D leeg → uit de tarieven)
-        res  = tax_mod.resolve_dividend_chain(A, None, None, None,
-                                              rv_rate=rv_rate, wht_rate=wht)
-        rA, rB, rC, rD, rRV = res["a"], res["b"], res["c"], res["d"], res["rv"]
-
-        # EUR-tegenwaarden + cash-boeking op basis van de (her)berekende keten.
         # Een EIGEN wisselkoers blijft behouden: die komt van je brokerafschrift en
         # mag nooit door de historische marktkoers vervangen worden. De bedragen
         # zelf worden wél opnieuw opgebouwd — beschermd tegen overschrijven is niet
         # hetzelfde als uitgesloten van controle.
         _own_fx = div_fx_override(d)
-
-        def _te(v):
-            return None if v is None else compute_eur(v, cur, ndat, _own_fx)[1]
-        a_eur, c_eur, d_eur = _te(rA), _te(rC), _te(rD)
-        gross_eur = a_eur if a_eur is not None else (c_eur if c_eur is not None else d_eur)
-        net_eur   = d_eur if d_eur is not None else c_eur
-        if gross_eur is None or net_eur is None:
-            continue
-        wh_eur = max(0.0, gross_eur - net_eur)
-        cbk = d.get("cash_basis") or "net"
-        if cbk == "none":
-            # Uitkering in aandelen (stockdividend): per definitie geen cash-boeking.
-            # Let op de valkuil: 0.0 is 'falsy', dus de dict-lookup met 'or'-terugval
-            # hieronder zou 0.0 stilzwijgend door het netto vervangen.
-            cash_eur = 0.0
+        stored = dividend_chain_fields(d)
+        _curs = {c for v, c in stored.values() if v is not None}
+        if len(_curs) > 1:
+            # Gemengde munten (bv. ① en ② in USD, ③ in EUR): ③ in EUR is wat je
+            # broker effectief omrekende en crediteerde — een feit, geen afleiding.
+            # ①-③ blijven dus staan; enkel ④, de RV en de EUR-bedragen volgen.
+            fields = {**stored, "d": (None, stored["d"][1])}
         else:
-            cash_eur = {"gross_before": a_eur, "gross_after": c_eur, "net": net_eur}.get(cbk)
-            if cash_eur is None:
-                cash_eur = net_eur
+            # Anker = ① bruto vóór bronbelasting; val terug op ③ of de opgeslagen bruto.
+            cur = d.get("currency") or "EUR"
+            if stored["a"][0] is not None:
+                fields = {"a": stored["a"]}
+            elif stored["c"][0] is not None:
+                fields = {"a": stored["c"]}
+            elif d.get("gross_amount") is not None:
+                fields = {"a": (d["gross_amount"], cur)}
+            else:
+                continue
+        res = resolve_div_chain(fields, ndat, fx_override=_own_fx,
+                                rv_rate=rv_rate, wht_rate=wht)
+        if res["error"]:
+            continue
+        rB, rD, rRV = res["b"], res["d"], res["rv"]
+        cbk = d.get("cash_basis") or "net"
+        cols = dividend_amount_columns(res, cbk)
+        if cols is None:
+            continue
+        gross_eur, net_eur, cash_eur = cols["gross_eur"], cols["net_eur"], cols["cash_eur"]
+        cur = cols["currency"]
 
         # Idempotent: enkel overslaan als zowel de keten áls de EUR/cash-velden al
         # kloppen. Zo herstelt een klik ook een stale cash-boeking (bv. na een eerdere
@@ -744,26 +796,22 @@ def _recompute_dividend_chain(divs, rv_rate: float, include_manual: bool = False
             "oud_netto_eur":   d.get("net_eur"),
             "nieuw_netto_eur": net_eur,
             "munt":      cur,
+            "oud_wht_cur":    stored["b"][1],
+            "nieuw_wht_cur":  res["cur"].get("b") or cur,
+            "oud_netto_cur":  stored["d"][1],
+            "nieuw_netto_cur": res["cur"].get("d") or cur,
         })
         if dry_run:
             continue
 
-        prim = rA if rA is not None else (rC if rC is not None else rD)
-        fx_prim = _own_fx or (compute_eur(prim, cur, ndat)[0] or 1.0)
         db.update_dividend(
-            d["id"], gross_amount=prim, withholding_tax=round(wh_eur / fx_prim, 2),
-            fx_rate=fx_prim, gross_eur=gross_eur, withholding_eur=wh_eur, net_eur=net_eur,
-            foreign_wht_withheld=1 if (rB and rB > 0) else 0,
+            d["id"], **cols,
             # Niet "de keten rekende een RV", maar "er is er een ingehouden": dat
             # laatste volgt uit de cash-boeking. Deze lijnen zijn per definitie niet
             # handmatig gecorrigeerd (die worden overgeslagen), dus er gaat hier geen
             # eigen keuze verloren.
             belgian_rv_withheld=db.rv_withheld_from_cash(cbk, rRV),
-            gross_before_wht=rA, gross_before_wht_cur=cur if rA is not None else None,
-            foreign_wht_amt=rB, foreign_wht_cur=cur if rB is not None else None,
-            gross_after_wht=rC, gross_after_wht_cur=cur if rC is not None else None,
-            belgian_rv_amt=rRV, net_received=rD, net_received_cur=cur if rD is not None else None,
-            cash_basis=cbk, cash_eur=cash_eur,
+            fx_manual=1 if _own_fx else 0,
             # Herberekende lijn is per definitie niet langer een handmatige correctie.
             manual_override=0)
     return changes
@@ -1034,31 +1082,31 @@ def backfill_eur(force: bool = False) -> int:
         ndat = d["date"][:10]
         # Eigen brokerkoers heeft altijd voorrang — ook bij een geforceerde backfill.
         _own = div_fx_override(d)
-        fx   = _own if _own else (compute_eur(1.0, cur, ndat)[0] or 1.0)
-        A, C, Dv = d.get("gross_before_wht"), d.get("gross_after_wht"), d.get("net_received")
-        if any(v is not None for v in (A, C, Dv)):
-            # Native keten aanwezig: de bedragen blijven, enkel hun EUR-tegenwaarde wijzigt.
-            prim       = A if A is not None else (C if C is not None else Dv)
-            net_native = Dv if Dv is not None else (C if C is not None else prim)
-            cbk        = d.get("cash_basis") or "net"
-            if cbk == "none":
-                cash_native = 0.0
-            else:
-                cash_native = {"gross_before": A, "gross_after": C, "net": net_native}.get(cbk)
-                if cash_native is None:
-                    cash_native = net_native
-            gross_eur = (prim or 0.0) * fx
-            net_eur   = (net_native or 0.0) * fx
-            cash_eur  = (cash_native or 0.0) * fx
-            wh_eur    = max(0.0, gross_eur - net_eur)
+        stored = dividend_chain_fields(d)
+        if any(stored[k][0] is not None for k in ("a", "c", "d")):
+            # Native keten aanwezig: de bedragen blijven, enkel hun EUR-tegenwaarde
+            # wijzigt — elk veld in zijn eigen munt (een ③ in EUR blijft dus ③).
+            res = resolve_div_chain(stored, ndat, fx_override=_own)
+            cols = None if res["error"] else dividend_amount_columns(
+                res, d.get("cash_basis") or "net")
+            if cols is None:
+                logger.warning(f"backfill_eur: dividend #{d['id']} overgeslagen — "
+                               f"{res['error'] or 'geen bruto/netto in de keten'}")
+                continue
+            db.update_dividend(d["id"], **{k: cols[k] for k in (
+                "fx_rate", "gross_eur", "withholding_eur", "net_eur", "cash_eur")})
         else:
             # Oude rij zonder keten: val terug op bruto/ingehouden.
+            fx = _own if _own else compute_eur(1.0, cur, ndat)[0]
+            if not fx:
+                logger.warning(f"backfill_eur: dividend #{d['id']} overgeslagen — "
+                               f"geen wisselkoers voor {cur}.")
+                continue
             gross_eur = (d["gross_amount"] or 0.0) * fx
             wh_eur    = (d["withholding_tax"] or 0.0) * fx
             net_eur   = gross_eur - wh_eur
-            cash_eur  = net_eur
-        db.update_dividend(d["id"], fx_rate=fx, gross_eur=gross_eur, withholding_eur=wh_eur,
-                           net_eur=net_eur, cash_eur=cash_eur)
+            db.update_dividend(d["id"], fx_rate=fx, gross_eur=gross_eur,
+                               withholding_eur=wh_eur, net_eur=net_eur, cash_eur=net_eur)
         n += 1
     return n
 

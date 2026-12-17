@@ -110,6 +110,171 @@ def verify_dividend_chain(a, b, c, d, tol: float = 0.02) -> list[str]:
     return issues
 
 
+# ── Keten met een munt per veld ───────────────────────────────────────────────
+# Elk veld van de keten heeft zijn eigen munt. Typisch geval: een Amerikaans
+# dividend bij Degiro — ① bruto en ② bronbelasting in USD, maar ③ (het bedrag dat
+# op je rekening komt) al in EUR, tegen de koers van je broker. Vroeger rekende de
+# keten zulke velden gewoon tegen elkaar (USD min EUR) en ging de omrekening naar
+# EUR overal uit van één munt voor de hele lijn. Deze functie is de enige plek die
+# een keten met gemengde munten oplost; alle schermen roepen ze aan.
+
+CHAIN_KEYS = ("a", "b", "c", "d")
+
+
+def resolve_dividend_chain_fx(fields: dict, rate_for, fx_override: float | None = None,
+                              rv_rate: float | None = None,
+                              wht_rate: float | None = None,
+                              tol: float = 0.02) -> dict:
+    """Los de keten ①-④ op wanneer elk veld een eigen munt kan hebben.
+
+    fields:      {"a": (bedrag|None, munt), "b": ..., "c": ..., "d": ...}
+    rate_for:    functie munt -> marktkoers naar EUR (of None als er geen is)
+    fx_override: je eigen brokerkoers voor de vreemde munt (heeft altijd voorrang)
+
+    Werkwijze
+      • Alle ingevulde velden in één munt: de keten wordt in die munt opgelost,
+        zoals altijd. Afgeleide velden krijgen diezelfde munt.
+      • Vreemde munt én EUR door elkaar: alles wordt naar EUR omgezet en daar
+        opgelost. De koers voor de vreemde munt is, in volgorde:
+          1. je eigen koers (fx_override);
+          2. de koers die je broker gebruikte, AFGELEID uit je eigen bedragen —
+             staan ① en ② in vreemde munt en ③ in EUR, dan is dat ③ / (① − ②).
+             Precies dat getal heeft je broker toegepast, en enkel daarmee
+             klopt ① − ② = ③ ook in euro;
+          3. de marktkoers van de dag.
+        Afgeleide velden ①/② krijgen de munt van hun tegenhanger (anders de
+        vreemde munt), ③/④ die van hun tegenhanger (anders EUR). De Belgische RV
+        staat altijd in de munt van ③ — daarop wordt ze berekend.
+
+    Retourneert a/b/c/d/rv (in hun eigen munt), 'cur' (munt per veld, 'rv' = munt
+    van ③), 'eur' (EUR-bedrag per veld), 'fx' (koers van de vreemde munt of None),
+    'foreign_cur', 'fx_source' ('eur' | 'eigen' | 'afgeleid' | 'markt'),
+    'fx_market', 'mixed', 'issues' (blokkerend), 'warnings' (ter info) en 'error'.
+    """
+    vals = {k: (fields.get(k) or (None, None)) for k in CHAIN_KEYS}
+    given = {k: (float(v), (c or "EUR").upper()) for k, (v, c) in vals.items() if v is not None}
+    out = {"a": None, "b": None, "c": None, "d": None, "rv": None,
+           "cur": {}, "eur": {}, "fx": None, "foreign_cur": None, "fx_source": "eur",
+           "fx_market": None, "mixed": False, "issues": [], "warnings": [], "error": None}
+    foreign = sorted({c for _, c in given.values() if c != "EUR"})
+    if len(foreign) > 1:
+        out["error"] = ("Meer dan één vreemde munt in dezelfde keten ("
+                        + ", ".join(foreign) + "). Gebruik per veld de vreemde munt of EUR.")
+        return out
+    X = foreign[0] if foreign else None
+    out["foreign_cur"] = X
+    curs = {c for _, c in given.values()}
+    mixed = len(curs) > 1
+    out["mixed"] = mixed
+
+    mkt = rate_for(X) if X else None
+    out["fx_market"] = mkt
+
+    if not mixed:
+        # ── Eén munt: oplossen in die munt ───────────────────────────────────
+        cur = next(iter(curs)) if curs else (X or "EUR")
+        g = {k: given[k][0] if k in given else None for k in CHAIN_KEYS}
+        res = resolve_dividend_chain(g["a"], g["b"], g["c"], g["d"],
+                                     rv_rate=rv_rate, wht_rate=wht_rate)
+        if cur == "EUR":
+            rate, src = 1.0, "eur"
+        elif fx_override:
+            rate, src = float(fx_override), "eigen"
+        else:
+            rate, src = mkt, "markt"
+        if rate is None:
+            out["error"] = (f"Geen wisselkoers gevonden voor {cur}. Geef je eigen koers "
+                            "(die van je broker) in.")
+            return out
+        for k in CHAIN_KEYS + ("rv",):
+            out[k] = res[k]
+            out["cur"][k] = cur
+            out["eur"][k] = None if res[k] is None else res[k] * rate
+        out["fx"] = rate if cur != "EUR" else None
+        out["fx_source"] = src
+        out["issues"] = verify_dividend_chain(res["a"], res["b"], res["c"], res["d"], tol=tol)
+        _rv_rate_warning(out, given, rv_rate)
+        return out
+
+    # ── Gemengd: vreemde munt X en EUR ──────────────────────────────────────
+    def _in(k, c):
+        return k in given and given[k][1] == c
+    rate, src = None, None
+    if fx_override:
+        rate, src = float(fx_override), "eigen"
+    else:
+        a = given.get("a", (None,))[0]
+        if _in("a", X) and _in("c", "EUR"):
+            if _in("b", X):
+                b_x = given["b"][0]
+            elif "b" not in given and wht_rate is not None:
+                b_x = a * wht_rate
+            else:
+                b_x = None
+            if b_x is not None and a - b_x > 0:
+                rate, src = given["c"][0] / (a - b_x), "afgeleid"
+            elif _in("b", "EUR") and a > 0:
+                rate, src = (given["b"][0] + given["c"][0]) / a, "afgeleid"
+    if rate is None:
+        rate, src = mkt, "markt"
+    if not rate or rate <= 0:
+        out["error"] = (f"Geen wisselkoers gevonden voor {X}. Geef je eigen koers "
+                        "(die van je broker) in.")
+        return out
+
+    def _to_eur(v, c):
+        return v if c == "EUR" else v * rate
+
+    ge = {k: _to_eur(v, c) for k, (v, c) in given.items()}
+    # Het bronbelastingtarief is een verhouding: het werkt in EUR net zo goed.
+    res = resolve_dividend_chain(ge.get("a"), ge.get("b"), ge.get("c"), ge.get("d"),
+                                 rv_rate=rv_rate, wht_rate=wht_rate)
+    pair = {"a": "b", "b": "a", "c": "d", "d": "c"}
+    for k in CHAIN_KEYS:
+        if k in given:
+            out[k], out["cur"][k] = given[k]
+        elif res[k] is None:
+            out["cur"][k] = None
+        else:
+            p = pair[k]
+            c = given[p][1] if p in given else (X if k in ("a", "b") else "EUR")
+            out["cur"][k] = c
+            out[k] = res[k] if c == "EUR" else res[k] / rate
+        out["eur"][k] = res[k]
+    out["eur"]["rv"] = res["rv"]
+    rv_cur = out["cur"].get("c") or "EUR"
+    out["cur"]["rv"] = rv_cur
+    out["rv"] = None if res["rv"] is None else (res["rv"] if rv_cur == "EUR" else res["rv"] / rate)
+    out["fx"], out["fx_source"] = rate, src
+    out["issues"] = verify_dividend_chain(res["a"], res["b"], res["c"], res["d"], tol=tol)
+    if src == "afgeleid" and mkt:
+        dev = (rate - mkt) / mkt
+        if abs(dev) > 0.03:
+            out["warnings"].append(
+                f"De koers die uit je bedragen volgt (1 {X} = {rate:.6g} EUR) wijkt "
+                f"{dev * 100:+.1f}% af van de marktkoers ({mkt:.6g}). Brokers rekenen met "
+                "een kleine marge, maar dit is veel: kijk na of ③ in EUR klopt.")
+    _rv_rate_warning(out, given, rv_rate)
+    return out
+
+
+def _rv_rate_warning(out: dict, given: dict, rv_rate: float | None):
+    """Zelf ingevulde ③ én ④: wijkt de RV die daaruit volgt af van het tarief?
+    Geen fout (bv. VVPR-bis 15%), maar wél een typische vergissing — een ④ die
+    nog van een eerdere invulling bleef staan terwijl ③ intussen wijzigde."""
+    if rv_rate is None or "c" not in given or "d" not in given:
+        return
+    c_e, rv_e = out["eur"].get("c"), out["eur"].get("rv")
+    if not c_e or rv_e is None:
+        return
+    eff = rv_e / c_e
+    if abs(eff - rv_rate) > 0.005 and abs(rv_e - c_e * rv_rate) > 0.02:
+        out["warnings"].append(
+            f"De Belgische RV die uit ③ en ④ volgt is {eff * 100:.1f}% van ③, niet "
+            f"{rv_rate * 100:g}%. Klopt ④ nog met ③? Laat ④ leeg om het te laten "
+            "berekenen.")
+
+
 # ── Buitenlandse bronbelasting per land ───────────────────────────────────────
 # Indicatieve standaardtarieven op dividenden voor een Belgische particulier
 # (verdragstarieven kunnen afwijken; bewerkbaar via ⚙️ Instellingen).
@@ -269,11 +434,27 @@ def dividend_rv_split(d: dict) -> dict:
     fx = d.get("fx_rate") or 1.0
     gross = (d.get("gross_eur") if d.get("gross_eur") is not None
              else (d.get("gross_amount") or 0.0))
-    foreign = (d.get("foreign_wht_amt") or 0.0) * fx
-    wh = d.get("withholding_eur")
-    if wh is None:
-        wh = (d.get("withholding_tax") or 0.0) * fx
-    chain_rv = max(0.0, (wh or 0.0) - foreign)
+    # Elk veld in ZIJN EIGEN munt naar EUR. Vroeger werd ② altijd met de koers van
+    # de lijn vermenigvuldigd en ③ uit bruto − ② afgeleid; stond ③ al in EUR (de
+    # broker rekende zelf om), dan klopte het bedrag na bronbelasting niet meer.
+    a_eur = db.dividend_field_eur(d, "gross_before_wht")
+    b_eur = db.dividend_field_eur(d, "foreign_wht_amt")
+    c_eur = db.dividend_field_eur(d, "gross_after_wht")
+    d_eur = db.dividend_field_eur(d, "net_received")
+    if b_eur is not None:
+        foreign = b_eur
+    elif a_eur is not None and c_eur is not None:
+        foreign = max(0.0, a_eur - c_eur)
+    else:
+        foreign = (d.get("foreign_wht_amt") or 0.0) * fx
+    after = c_eur if c_eur is not None else max(0.0, gross - foreign)
+    if c_eur is not None and d_eur is not None:
+        chain_rv = max(0.0, c_eur - d_eur)
+    else:
+        wh = d.get("withholding_eur")
+        if wh is None:
+            wh = (d.get("withholding_tax") or 0.0) * fx
+        chain_rv = max(0.0, (wh or 0.0) - foreign)
     flag = d.get("belgian_rv_withheld")
     if flag is None:
         # Rij van vóór de kolom bestond: terugvallen op dezelfde regel als elders.
@@ -283,12 +464,45 @@ def dividend_rv_split(d: dict) -> dict:
     return {
         "gross_eur":         gross,
         "foreign_wht_eur":   foreign,
-        "after_foreign_eur": max(0.0, gross - foreign),
+        "after_foreign_eur": after,
         "chain_rv_eur":      chain_rv,
         "be_rv_eur":         chain_rv if withheld else 0.0,
         "rv_withheld":       withheld,
         "cash_basis":        d.get("cash_basis") or "net",
     }
+
+
+REGIME_LABELS = {
+    "vrijstelling":        "Vrijstelling gewone aandelen — RV terug te vorderen",
+    "vrijstelling_deels":  "Deels vrijgesteld — rest: RV bevrijdend",
+    "bevrijdend":          "RV ingehouden en bevrijdend (korf vol)",
+    "bevrijdend_fonds":    "Fonds/ETF — RV ingehouden en bevrijdend",
+    "bevrijdend_ander":    "Ander roerend inkomen — RV ingehouden en bevrijdend",
+    "zelf_aangeven":       "Zelf aan te geven — 30% verschuldigd",
+    "zelf_aangeven_fonds": "Fonds/ETF — zelf aan te geven, 30% verschuldigd",
+    "zelf_aangeven_ander": "Ander roerend inkomen — zelf aan te geven",
+}
+
+
+def _dividend_regime(ln: dict, rv_rate: float) -> tuple[str, str]:
+    """Onder welk stelsel valt één dividendlijn in de personenbelasting?
+
+    Doorslaggevend zijn (1) of er ECHT Belgische RV werd ingehouden, (2) of het om
+    een gewoon aandeel gaat (enkel die komen in de korf van de vrijstelling) en
+    (3) hoeveel van de korf deze lijn kreeg."""
+    if ln["kind"] != "dividend":
+        key = "bevrijdend_ander" if ln["rv_withheld"] else "zelf_aangeven_ander"
+    elif not ln["counts_stock"]:
+        key = "bevrijdend_fonds" if ln["rv_withheld"] else "zelf_aangeven_fonds"
+    elif not ln["rv_withheld"]:
+        key = "zelf_aangeven"
+    elif ln["in_basket_eur"] >= ln["base_eur"] - 0.005:
+        key = "vrijstelling"
+    elif ln["in_basket_eur"] > 0.005:
+        key = "vrijstelling_deels"
+    else:
+        key = "bevrijdend"
+    return REGIME_LABELS[key], key
 
 
 def dividend_tax_benefit(year: int | None = None, accounts=None) -> dict:
@@ -335,7 +549,24 @@ def dividend_tax_benefit(year: int | None = None, accounts=None) -> dict:
         yd = per_year.setdefault(yr, {
             "qualifying_gross": 0.0, "qualifying_gross_rv": 0.0,
             "qualifying_gross_no_rv": 0.0, "be_rv_qualifying": 0.0,
-            "fbb_base_fr": 0.0, "excluded_gross": 0.0})
+            "fbb_base_fr": 0.0, "excluded_gross": 0.0, "lines": []})
+        kind = d.get("kind") or "dividend"
+        is_stock = counts_as_dividend_stock(a)
+        # Eén record per lijn: daarmee toont de belastingpagina per dividend onder
+        # welk stelsel het valt, en de totalen hieronder komen uit DEZELFDE records.
+        yd["lines"].append({
+            "id": d.get("id"), "date": str(d["date"])[:10], "ticker": d.get("ticker"),
+            "name": a.get("name") or d.get("ticker") or "—",
+            "account": d.get("account") or db.DEFAULT_ACCOUNT,
+            "country": country, "kind": kind,
+            "asset_type": a.get("asset_type") or ("—" if not d.get("ticker") else "stock"),
+            "counts_stock": is_stock,
+            "qualifying": is_stock and kind == "dividend",
+            "gross_eur": gross_eur, "foreign_wht_eur": sp["foreign_wht_eur"],
+            "base_eur": net_after_foreign, "be_rv_eur": be_rv_eur,
+            "rv_withheld": sp["rv_withheld"],
+            "in_basket_eur": 0.0, "reclaim_eur": 0.0, "fbb_eur": 0.0,
+        })
         # Enkel individuele aandelen (geen fondsen/ETF's, tenzij expliciet
         # gemarkeerd met 'Dividend telt als aandeel') én echte dividenden
         # (geen interest / securities lending) komen in aanmerking voor de
@@ -361,9 +592,34 @@ def dividend_tax_benefit(year: int | None = None, accounts=None) -> dict:
     tot_reclaim = tot_fbb = 0.0
     for yr, yd in per_year.items():
         # De korf wordt gevuld met de dividenden waarop RV is ingehouden: enkel
-        # daar staat voorheffing tegenover die teruggegeven kan worden.
+        # daar staat voorheffing tegenover die teruggegeven kan worden. Volgorde:
+        # het hoogste effectieve RV-tarief eerst (dan levert de korf het meest op),
+        # bij gelijk tarief de oudste eerst. Per lijn is de terug te vorderen RV het
+        # deel van de ingehouden RV dat op het vrijgestelde stuk slaat. Bij 30% is
+        # dat exact 30% van het bedrag in de korf — zoals voorheen; bij een lager
+        # tarief (bv. VVPR-bis 15%) wordt niet langer meer teruggevraagd dan er op
+        # dat stuk werkelijk werd ingehouden.
+        room = cap_amount
+        basket = [ln for ln in yd["lines"]
+                  if ln["qualifying"] and ln["rv_withheld"] and ln["base_eur"] > 0]
+        basket.sort(key=lambda ln: (-(ln["be_rv_eur"] / ln["base_eur"]), ln["date"]))
+        for ln in basket:
+            take = min(ln["base_eur"], max(0.0, room))
+            room -= take
+            ln["in_basket_eur"] = take
+            ln["reclaim_eur"] = ln["be_rv_eur"] * (take / ln["base_eur"])
+        if fbb_enabled:
+            for ln in yd["lines"]:
+                if ln["qualifying"] and ln["country"] == "FR":
+                    ln["fbb_eur"] = ln["base_eur"] * fbb_rate
+        for ln in yd["lines"]:
+            ln["regime"], ln["regime_key"] = _dividend_regime(ln, rv_rate)
+            ln["to_declare_eur"] = (ln["base_eur"] if ln["regime_key"] in
+                                    ("zelf_aangeven", "zelf_aangeven_fonds",
+                                     "zelf_aangeven_ander") else 0.0)
+            ln["tax_due_eur"] = ln["to_declare_eur"] * rv_rate
         eligible_gross = min(yd["qualifying_gross_rv"], cap_amount)
-        reclaim = min(yd["be_rv_qualifying"], eligible_gross * rv_rate)
+        reclaim = sum(ln["reclaim_eur"] for ln in basket)
         fbb = (yd["fbb_base_fr"] * fbb_rate) if fbb_enabled else 0.0
         out_years[yr] = {
             **yd,
