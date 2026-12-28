@@ -52,9 +52,9 @@ def job_track_prices():
     """Sla actuele koersen op voor de activa met een OPEN positie.
 
     Volledig verkochte posities worden overgeslagen: hun historiek blijft bewaard, maar
-    er is geen reden om er elke 5 minuten netwerkcalls aan te besteden. Activa waarvoor
-    de koersophaling is gestopt (10 mislukte pogingen op rij, zie market_data) worden
-    binnenin get_current_price overgeslagen."""
+    er is geen reden om er elke 5 minuten netwerkcalls aan te besteden. Activa met 10
+    mislukte pogingen op rij (zie market_data) krijgen binnenin get_current_price nog
+    een poging per dag."""
     if not db.get_assets():
         logger.info("Geen activa geregistreerd — koerstracking overgeslagen.")
         return
@@ -69,7 +69,7 @@ def job_track_prices():
         # Namen erbij: zonder die lijst kan je niet controleren of de app terecht
         # denkt dat een positie gesloten is.
         logger.info(f"⏭️  {len(closed)} gesloten positie(s) overgeslagen: {', '.join(closed)}")
-    prices = md.get_prices_for_tickers(tickers)
+    prices = md.get_prices_for_tickers(tickers, allow_stale=False)
     saved, failed = 0, []
     for ticker, info in prices.items():
         if info["price"] is not None:
@@ -78,6 +78,11 @@ def job_track_prices():
         else:
             failed.append(ticker)
     logger.info(f"✅ {saved}/{len(tickers)} koersen opgeslagen")
+    # Wisselkoersen mee ophalen: valuation_rate bewaart ze, zodat posities in vreemde munt
+    # ook tijdens een storing een (als oud gemarkeerde) waarde houden.
+    for cur in sorted({i.get("currency") or "EUR" for i in prices.values()
+                       if i["price"] is not None} - {"EUR"}):
+        md.valuation_rate(cur)
     if failed:
         logger.warning(f"⚠️ Geen koers gevonden voor: {', '.join(failed)} "
                        "(alle bronnen faalden — zie eventuele voorgaande regels voor detail "
@@ -127,7 +132,7 @@ def job_track_idea_prices():
         logger.info("Geen AI-koopideeën om op te volgen — overgeslagen.")
         return
     logger.info(f"🔎 Koersen van {len(tickers)} voorgesteld(e) aande(e)l(en) opvolgen...")
-    prices = md.get_prices_for_tickers(tickers)
+    prices = md.get_prices_for_tickers(tickers, allow_stale=False)
     saved, failed = 0, []
     for ticker, info in prices.items():
         if info["price"] is not None:

@@ -20,7 +20,7 @@ from views.common import (
     daily_pl, delta_color, dividends_net_eur, eur, get_overview,
     has_income_tax, num, pct, per_asset_result, perf_held_summary,
     perf_mode, perf_net, render_realized_history, show_df, sign_icon,
-    sticky, sticky_save
+    sticky, sticky_save, valuation_warning
 )
 
 logger = logging.getLogger("app.dashboard")
@@ -67,6 +67,8 @@ def page_dashboard():
     if not pv and sel_realized:
         st.info("ℹ️ Geen open posities voor deze selectie, maar er is wel een gerealiseerde historiek "
                 "(bv. een rekening die je hebt afgesloten). Die zie je hieronder.")
+
+    valuation_warning(overview)
 
     total_val  = overview["total_portfolio_value"]
     total_cost = overview["total_cost_basis"]
@@ -115,13 +117,18 @@ def page_dashboard():
     # volgend bezoek met een ándere filter een verschil zag dat nergens op sloeg.
     # Deze meting is een eigenschap van je portefeuille, niet van je schermkeuze.
     _visit_val = total_val
+    _visit_gaps = overview.get("missing_prices")
     if acct:
         try:
             _full_ov, _, _ = get_overview(year, None)
             _visit_val = _full_ov["total_portfolio_value"]
+            _visit_gaps = _full_ov.get("missing_prices")
         except Exception as exc:
             logger.warning(f"bezoekblok: totale portefeuillewaarde niet bepaald ({exc})")
             _visit_val = None
+    if _visit_gaps:
+        # Onvolledige waarde: niet vergelijken en zeker niet als referentie bewaren.
+        _visit_val = None
 
     def _visit_block():
         if _visit_val is None:

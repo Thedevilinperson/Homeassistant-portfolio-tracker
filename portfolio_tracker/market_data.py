@@ -4,6 +4,7 @@ Haalt koersen, wisselkoersen (actueel + historisch) en basisbedrijfsinfo op.
 """
 import time
 import logging
+import threading
 from datetime import date as date_cls
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -32,6 +33,74 @@ def _cached(ticker: str) -> tuple[float, str] | tuple[None, None]:
 
 def _store(ticker: str, price: float, currency: str):
     _CACHE[ticker] = (time.time(), price, currency)
+
+
+# ── Internetstoring herkennen ────────────────────────────────────────────────
+# "Geen koers" kan twee dingen betekenen: dit effect staat nergens genoteerd, of er is
+# op dit moment geen internet. Enkel het eerste zegt iets over het activum. Zonder dat
+# onderscheid duwt een storing van een uur ELK activum over de faalgrens, waarna de
+# koersophaling ook na het herstel gestopt blijft.
+_NET_HOSTS = ("query1.finance.yahoo.com", "live.euronext.com", "api.onvista.de")
+_NET_TTL = 60        # zo lang (s) geldt een vaststelling "geen internet"
+_NET_OK_TTL = 120    # zo lang (s) geldt een vaststelling "internet werkt"
+_NET_STATE = {"ts": 0.0, "ok": True}
+_NET_LOCK = threading.Lock()
+
+
+def _net_mark_ok():
+    _NET_STATE.update(ts=time.time(), ok=True)
+
+
+def _net_known_offline() -> bool:
+    """Werd zonet vastgesteld dat er geen internet is? Doet zelf geen netwerkcall."""
+    return not _NET_STATE["ok"] and (time.time() - _NET_STATE["ts"]) < _NET_TTL
+
+
+def _internet_ok() -> bool:
+    """Is minstens een van de koersbronnen bereikbaar? Kort gecachet, zodat acht
+    parallelle ophalingen samen maar een keer controleren."""
+    with _NET_LOCK:
+        age = time.time() - _NET_STATE["ts"]
+        if age < (_NET_OK_TTL if _NET_STATE["ok"] else _NET_TTL):
+            return _NET_STATE["ok"]
+        import socket
+        ok = False
+        for host in _NET_HOSTS:
+            try:
+                socket.create_connection((host, 443), timeout=3).close()
+                ok = True
+                break
+            except OSError:
+                continue
+        if not ok:
+            logger.warning("Geen enkele koersbron bereikbaar (internetstoring?) — koersen "
+                           "worden niet ververst en de faaltellers blijven ongemoeid.")
+        _NET_STATE.update(ts=time.time(), ok=ok)
+        return ok
+
+
+def reset_fetch_state():
+    """Vergeet alle tijdelijke 'niet proberen'-toestanden, zodat de volgende ophaling
+    echt alles opnieuw probeert (knop 'Ververs prijzen')."""
+    _CACHE.clear()
+    _FAIL_CACHE.clear()
+    _FX_FAIL.clear()
+    _GIVEN_UP_LOGGED.clear()
+    _NET_STATE.update(ts=0.0, ok=True)
+
+
+def _manual_fallback(ticker: str) -> dict | None:
+    """Handmatige koers als laatste redmiddel, behalve tijdens een internetstoring als er
+    een eerder opgehaalde koers is: een handmatige koers van maanden geleden mag de koers
+    van vanmorgen niet verdringen. De oproeper valt dan terug op die laatste koers."""
+    try:
+        import database as _db
+        mp = _db.get_manual_price(ticker)
+        if mp and _net_known_offline() and _db.get_latest_price(ticker):
+            return None
+        return mp
+    except Exception:
+        return None
 
 
 # ── Afgeleide koers (FCPE/werkgeversfondsen) ─────────────────────────────────
@@ -268,9 +337,11 @@ def _yahoo_isin_quote(isin: str) -> dict:
             quotes = resp.json().get("quotes", [])
             if quotes:
                 quote = quotes[0]
+            # Enkel een ECHT antwoord onthouden (ook een leeg). Een netwerkfout is geen
+            # bewijs dat Yahoo deze ISIN niet kent, en deze cache leeft tot de herstart.
+            _ISIN_QUOTE_CACHE[isin] = quote
     except Exception as e:
         logger.warning(f"_yahoo_isin_quote({isin}): {e}")
-    _ISIN_QUOTE_CACHE[isin] = quote
     return quote
 
 
@@ -281,7 +352,8 @@ def _yahoo_symbol_for_isin(isin: str) -> str | None:
     if isin in _ISIN_SYMBOL_CACHE:
         return _ISIN_SYMBOL_CACHE[isin] or None
     sym = _yahoo_isin_quote(isin).get("symbol") or ""
-    _ISIN_SYMBOL_CACHE[isin] = sym
+    if sym or isin in _ISIN_QUOTE_CACHE:      # niet onthouden na een netwerkfout
+        _ISIN_SYMBOL_CACHE[isin] = sym
     return sym or None
 
 
@@ -314,9 +386,9 @@ def _yahoo_isin_candidates(isin: str) -> list[dict]:
                     "quoteType": (q.get("quoteType") or "").upper(),
                     "exchange":  q.get("exchDisp") or q.get("exchange") or "",
                 })
+            _ISIN_QUOTES_CACHE[isin] = out    # niet na een netwerkfout
     except Exception as e:
         logger.warning(f"_yahoo_isin_candidates({isin}): {e}")
-    _ISIN_QUOTES_CACHE[isin] = out
     return out
 
 
@@ -757,7 +829,6 @@ def _dbg_headers(url: str) -> dict:
     }
 
 
-import threading
 _DBG_LOCK = threading.Lock()  # gedeelde BF-sessie + salt-/blok-status zijn niet
                              # thread-safe; koersen worden sinds 0.30.0 parallel
                              # opgehaald, dus BF-calls verlopen een voor een
@@ -1752,8 +1823,11 @@ def _euronext_resolve(isin: str) -> str | None:
     # Aftasten. HTTP 200 alleen is GEEN bewijs: Euronext geeft ook 200 op een leeg fragment.
     # Enkel een echt geparste tabel (>= 3 rijen) telt als "dit instrument bestaat hier".
     best = None
+    answered = True       # gaf elke handelsplaats een echt antwoord?
     for cand in _euronext_mic_candidates(isin):
         price, _cur, status, tbl = _euronext_quote_table(isin, cand)
+        if not status or status == 429 or status >= 500:
+            answered = False
         if status == 200 and len(tbl) >= 3:
             _EURONEXT_MIC_CACHE[isin] = cand
             logger.info(f"_euronext_resolve({isin}): handelsplaats {cand} (afgetast, "
@@ -1763,6 +1837,12 @@ def _euronext_resolve(isin: str) -> str | None:
             return cand
         if status == 200 and best is None:
             best = cand
+    if not answered:
+        # Storing of overbelasting: geen bewijs dat Euronext dit instrument niet kent.
+        # Onthouden zou het effect zonder koers zetten tot de volgende herstart.
+        logger.info(f"_euronext_resolve({isin}): geen volledig antwoord van Euronext — "
+                    "wordt later opnieuw geprobeerd.")
+        return None
     _EURONEXT_MIC_CACHE[isin] = ""
     if best:
         logger.info(f"_euronext_resolve({isin}): {best} gaf wel HTTP 200 maar een LEEG fragment "
@@ -2161,9 +2241,11 @@ def _yf_symbol(ticker: str) -> str | None:
     return ticker
 
 
-# Na zoveel mislukte pogingen op rij stopt de app met koersen ophalen voor een activum.
-# Vijf bronnen die tien keer na elkaar niets vinden = geen tijdelijke storing.
+# Na zoveel ECHTE mislukte pogingen op rij (met werkend internet) schakelt de app voor een
+# activum over op een poging per dag. Nooit definitief stoppen: dan zou een activum na een
+# lange storing bij een bron zonder koers blijven tot iemand het merkt.
 MAX_PRICE_FAILURES = 10
+GIVEN_UP_RETRY = 24 * 3600
 _GIVEN_UP_LOGGED: set[str] = set()   # één waarschuwing per proces, geen logspam
 _CURRENCY_MISMATCH_LOGGED: set[str] = set()
 
@@ -2376,6 +2458,14 @@ def fcpe_value(ticker: str, cfg: dict | None = None, on_date: str | None = None,
     return res, (spot_currency or "EUR")
 
 
+def _fail_limit_reached(ticker: str) -> bool:
+    try:
+        import database as _db
+        return _db.get_price_fail_count(ticker) >= MAX_PRICE_FAILURES
+    except Exception:
+        return False
+
+
 def get_current_price(ticker: str, _depth: int = 0) -> tuple[float | None, str | None]:
     """Actuele koers + munt. De ISIN is de bron van waarheid voor koersopzoeking
     (uniek en ondubbelzinnig, i.t.t. een Yahoo-ticker met beurssuffix). Volgorde:
@@ -2406,15 +2496,9 @@ def get_current_price(ticker: str, _depth: int = 0) -> tuple[float | None, str |
         if res is not None:
             _store(ticker, res["value"], cur or "EUR")
             return res["value"], cur or "EUR"
-        try:
-            # database wordt in deze module bewust pas binnen de functie geïmporteerd
-            # (anders ontstaat er een kringloop met database.py).
-            import database as _db
-            mp = _db.get_manual_price(ticker)
-            if mp:
-                return mp["price"], mp["currency"]
-        except Exception:
-            pass
+        mp = _manual_fallback(ticker)
+        if mp:
+            return mp["price"], mp["currency"]
         logger.warning(f"get_current_price({ticker}): fondsformule kon niet gerekend "
                        "worden (geen koers voor de onderliggende waarde of parameters "
                        "onvolledig).")
@@ -2432,14 +2516,11 @@ def get_current_price(ticker: str, _depth: int = 0) -> tuple[float | None, str |
             _store(ticker, p, ucur or "EUR")
             return p, ucur or "EUR"
         # Onderliggende zonder koers: laatste redmiddel = handmatige koers. NOOIT
-        # stilzwijgend een oude of verzonnen waarde — liever geen koers dan een foute.
-        try:
-            import database as _db
-            mp = _db.get_manual_price(ticker)
-            if mp:
-                return mp["price"], mp["currency"]
-        except Exception:
-            pass
+        # stilzwijgend een oude of verzonnen waarde (de laatst bekende koers wordt pas in
+        # get_prices_for_tickers gebruikt, en daar altijd als 'oud' gemarkeerd).
+        mp = _manual_fallback(ticker)
+        if mp:
+            return mp["price"], mp["currency"]
         logger.warning(f"get_current_price({ticker}): geen koers voor onderliggende waarde "
                        f"{dcfg['underlying_ticker']} en geen handmatige koers.")
         return None, None
@@ -2458,11 +2539,17 @@ def get_current_price(ticker: str, _depth: int = 0) -> tuple[float | None, str |
                         "geen handmatige koers ingesteld.")
             return None, None
 
-        # Faalgrens: tien keer op rij niets gevonden bij álle bronnen is geen tijdelijke
-        # storing meer. Verdere pogingen zijn enkel verspilde netwerkcalls en logruis, dus
-        # de app stopt met proberen tot je de teller terugzet (Activa → koersophaling
-        # heractiveren) of een handmatige koers instelt.
-        if _db.get_price_fail_count(ticker) >= MAX_PRICE_FAILURES:
+        n_fail = _db.get_price_fail_count(ticker)
+        # Teller op nul terwijl dit proces het activum nog overslaat: het andere proces
+        # (app of planner) vond intussen wel een koers, of je heractiveerde het.
+        if n_fail == 0 and ticker in _FAIL_CACHE and _db.get_asset(ticker):
+            _FAIL_CACHE.pop(ticker, None)
+
+        # Faalgrens: tien keer op rij niets gevonden bij álle bronnen, met werkend
+        # internet. Dan nog maar een poging per dag: genoeg om vanzelf te herstellen,
+        # weinig genoeg om geen netwerkcalls en logregels te verspillen.
+        if (n_fail >= MAX_PRICE_FAILURES
+                and (time.time() - _FAIL_CACHE.get(ticker, 0)) < GIVEN_UP_RETRY):
             mp = _db.get_manual_price(ticker)
             if mp:
                 _store(ticker, mp["price"], mp["currency"])
@@ -2471,13 +2558,14 @@ def get_current_price(ticker: str, _depth: int = 0) -> tuple[float | None, str |
                 _GIVEN_UP_LOGGED.add(ticker)
                 logger.warning(
                     f"get_current_price({ticker}): {MAX_PRICE_FAILURES}x na elkaar geen koers "
-                    "gevonden bij geen enkele bron — koersophaling is gestopt voor dit activum. "
+                    "gevonden bij geen enkele bron — nog een poging per dag voor dit activum. "
                     "Zet een handmatige koers, of heractiveer het ophalen op de Activa-pagina.")
             return None, None
     except Exception as exc:
         logger.warning(f"get_current_price({ticker}): status-check faalde ({exc})")
 
-    recently_failed = (time.time() - _FAIL_CACHE.get(ticker, 0)) < FAIL_CACHE_TTL
+    recently_failed = ((time.time() - _FAIL_CACHE.get(ticker, 0)) < FAIL_CACHE_TTL
+                       or _net_known_offline())
 
     isin = _asset_isin(ticker)
     ticker_is_isin = _isin_valid(ticker.strip().upper())
@@ -2553,18 +2641,25 @@ def get_current_price(ticker: str, _depth: int = 0) -> tuple[float | None, str |
                     f"{want} (de munt van het activum) — koers in {currency} via {src} "
                     "gebruikt en omgerekend. Controleer de munt van het activum.")
 
+    # Niets gevonden: ligt het aan het activum of aan de verbinding? (Vóór de handmatige
+    # koers, want die hangt van dit antwoord af.)
+    offline = price is None and (_net_known_offline()
+                                 or (not recently_failed and not _internet_ok()))
+
     # 4) Handmatige koers — laatste redmiddel
     if price is None:
-        try:
-            import database as _db
-            mp = _db.get_manual_price(ticker)
-            if mp:
+        mp = _manual_fallback(ticker)
+        if mp:
+            # Voorbij de faalgrens: de volgende poging pas over een dag.
+            if ticker in _GIVEN_UP_LOGGED or _fail_limit_reached(ticker):
+                if not offline:
+                    _FAIL_CACHE[ticker] = time.time()
+            else:
                 _FAIL_CACHE.pop(ticker, None)
-                return mp["price"], mp["currency"]
-        except Exception:
-            pass
+            return mp["price"], mp["currency"]
 
     if price is not None:
+        _net_mark_ok()
         price = float(price)
         currency = currency or "EUR"
         _store(ticker, price, currency)
@@ -2580,18 +2675,21 @@ def get_current_price(ticker: str, _depth: int = 0) -> tuple[float | None, str |
             pass
         return price, currency
 
-    if not recently_failed:
-        _FAIL_CACHE[ticker] = time.time()
-    # Mislukt: tel dit mee. Bereikt de teller MAX_PRICE_FAILURES, dan stopt de app hierboven
-    # met verdere pogingen voor dit activum.
+    # Geen internet, of de bronnen werden daarnet al geprobeerd: dit was geen echte poging
+    # en telt dus niet mee. (Vroeger telde elke ronde van 5 minuten, ook tijdens de 30
+    # minuten waarin de bronnen bewust overgeslagen werden: tien tellen waren zo op na
+    # drie kwartier in plaats van na tien pogingen.)
+    if offline or recently_failed:
+        return None, None
+    _FAIL_CACHE[ticker] = time.time()
     try:
         import database as _db
         n = _db.record_price_failure(ticker)
         if n == MAX_PRICE_FAILURES:
             logger.warning(
                 f"get_current_price({ticker}): {n}e mislukte poging op rij — koersophaling "
-                "wordt voor dit activum GESTOPT. Zet een handmatige koers, of heractiveer het "
-                "ophalen op de Activa-pagina.")
+                "wordt voor dit activum beperkt tot een poging per dag. Zet een handmatige "
+                "koers, of heractiveer het ophalen op de Activa-pagina.")
         elif n and n % 3 == 0:
             logger.info(f"get_current_price({ticker}): {n}/{MAX_PRICE_FAILURES} mislukte "
                         "pogingen op rij.")
@@ -2600,8 +2698,15 @@ def get_current_price(ticker: str, _depth: int = 0) -> tuple[float | None, str |
     return None, None
 
 
-def get_prices_for_tickers(tickers: list[str], max_stale_minutes: int | None = None) -> dict[str, dict]:
+def get_prices_for_tickers(tickers: list[str], max_stale_minutes: int | None = None,
+                           allow_stale: bool = True) -> dict[str, dict]:
     """Koersen voor een lijst tickers.
+
+    allow_stale=True: vindt geen enkele bron een koers, dan komt de LAATST BEKENDE koers
+    uit price_history terug, gemarkeerd met 'stale': True en 'as_of' (het tijdstip). Een
+    positie zonder koers telt anders voor nul mee, waardoor de portefeuille bij een
+    internetstoring lijkt in te storten. Wie koersen WEGSCHRIJFT, geeft allow_stale=False
+    mee: een oude koers mag nooit met een nieuw tijdstip in de historiek belanden.
 
     max_stale_minutes=None (standaard, gedrag van de scheduler): alles live
     ophalen, maar nu PARALLEL i.p.v. een voor een - de totale duur wordt zo
@@ -2646,10 +2751,27 @@ def get_prices_for_tickers(tickers: list[str], max_stale_minutes: int | None = N
 
     if remaining:
         from concurrent.futures import ThreadPoolExecutor
+        # Eén snelle controle vooraf: zonder internet hoeft niet elk activum eerst op elke
+        # bron te wachten.
+        _internet_ok()
         workers = min(8, len(remaining))
         with ThreadPoolExecutor(max_workers=workers) as ex:
             for ticker, (price, currency) in zip(remaining, ex.map(get_current_price, remaining)):
                 result[ticker] = {"price": price, "currency": currency}
+
+    missing = [t for t in result if result[t]["price"] is None]
+    if allow_stale and missing:
+        try:
+            import database as _db
+            last = _db.get_latest_prices(missing)
+            for t in missing:
+                row = last.get(t.upper())
+                if row and row.get("price") is not None:
+                    result[t] = {"price": float(row["price"]),
+                                 "currency": row.get("currency") or "EUR",
+                                 "stale": True, "as_of": row["timestamp"]}
+        except Exception as e:
+            logger.warning(f"get_prices_for_tickers: laatst bekende koersen lezen faalde ({e})")
     return result
 
 
@@ -2661,6 +2783,8 @@ def get_exchange_rate(from_currency: str, to_currency: str = "EUR") -> float | N
     cached_price, _ = _cached(pair)
     if cached_price is not None:
         return cached_price
+    if _net_known_offline():
+        return None
     try:
         tkr = yf.Ticker(pair)
         info = tkr.info
@@ -2672,16 +2796,57 @@ def get_exchange_rate(from_currency: str, to_currency: str = "EUR") -> float | N
         if rate:
             rate = float(rate)
             _store(pair, rate, to_currency)
+            _remember_fx(pair, rate)
             return rate
     except Exception as e:
         logger.warning(f"get_exchange_rate({from_currency}/{to_currency}): {e}")
     return None
 
 
-def convert_to_eur(amount: float, currency: str) -> float | None:
+def _remember_fx(pair: str, rate: float):
+    """Bewaar de laatst opgehaalde wisselkoers, voor de waardering tijdens een storing."""
+    try:
+        import json
+        import database as _db
+        _db.set_setting(f"fx_last_{pair}", json.dumps(
+            {"rate": rate, "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}))
+    except Exception as e:
+        logger.info(f"_remember_fx({pair}): {e}")
+
+
+_FX_FAIL: dict[str, float] = {}   # munt -> epoch van de laatste mislukte ophaling
+
+
+def valuation_rate(currency: str) -> tuple[float | None, str | None]:
+    """(wisselkoers naar EUR, tijdstip) om een POSITIE te waarderen. Het tijdstip is None
+    bij een actuele koers; lukt ophalen niet, dan komt de laatst bekende koers terug met
+    het tijdstip erbij.
+
+    Bewust gescheiden van get_exchange_rate: die wordt ook gebruikt om transacties en
+    dividenden te BOEKEN, en daar mag nooit ongemerkt een oude koers in terechtkomen."""
     if currency == "EUR":
-        return amount
-    rate = get_exchange_rate(currency, "EUR")
+        return 1.0, None
+    # Na een mislukking een minuut wachten: anders doet elke positie in die munt opnieuw
+    # een trage, mislukkende netwerkcall.
+    if (time.time() - _FX_FAIL.get(currency, 0)) >= 60:
+        rate = get_exchange_rate(currency, "EUR")
+        if rate:
+            _FX_FAIL.pop(currency, None)
+            return rate, None
+        _FX_FAIL[currency] = time.time()
+    try:
+        import json
+        import database as _db
+        last = json.loads(_db.get_setting(f"fx_last_{currency}EUR=X") or "{}")
+        if last.get("rate"):
+            return float(last["rate"]), last.get("ts")
+    except Exception as e:
+        logger.warning(f"valuation_rate({currency}): {e}")
+    return None, None
+
+
+def convert_to_eur(amount: float, currency: str) -> float | None:
+    rate, _as_of = valuation_rate(currency)
     return amount * rate if rate else None
 
 

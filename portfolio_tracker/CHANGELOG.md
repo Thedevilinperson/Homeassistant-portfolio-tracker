@@ -2,6 +2,43 @@
 
 Alle noemenswaardige wijzigingen aan de Portfolio Tracker add-on.
 
+## 1.8.23
+### 🌐 Een internetstoring laat de portefeuille niet meer instorten
+
+**Aanleiding.** Na een ochtend zonder internet misten een aantal activa hun koers, ook
+nadat de verbinding terug was. De portefeuillewaarde leek daardoor sterk gezakt.
+
+**Oorzaken**
+
+- De faalteller maakte geen onderscheid tussen "dit effect staat nergens genoteerd" en
+  "er is geen internet". Bovendien telde elke ronde van 5 minuten mee, ook tijdens de
+  30 minuten waarin de bronnen bewust overgeslagen werden. Na ongeveer drie kwartier
+  storing stond de teller op 10 en stopte de ophaling definitief.
+- Een mislukte opzoeking van de handelsplaats (Euronext) of het symbool (Yahoo) werd tot
+  de volgende herstart onthouden als "bestaat niet", ook als de oorzaak een netwerkfout was.
+- Een positie zonder koers of wisselkoers telde stilzwijgend voor nul mee.
+
+**Wat er veranderd is**
+
+- De app controleert bij een mislukking of er internet is. Zo niet, dan blijven de tellers
+  ongemoeid en herneemt de ophaling binnen enkele minuten na het herstel.
+- Enkel echte pogingen tellen. Na tien stopt de app niet meer definitief, maar probeert ze
+  nog één keer per dag.
+- Zonder actuele koers rekent de app met de laatst bekende koers en wisselkoers, met een
+  melding op 📊 Dashboard, 💼 Portefeuille en in de zijbalk. Posities waarvoor helemaal
+  niets bekend is, worden apart gemeld als "Portefeuillewaarde onvolledig".
+- Een laatst bekende koers wordt nooit opnieuw weggeschreven, en een laatst bekende
+  wisselkoers dient enkel om te waarderen, nooit om te boeken.
+- Tijdens een storing verdringt een (oude) handmatige koers de laatst opgehaalde koers niet.
+- Netwerkfouten worden niet meer onthouden als "effect onbekend".
+- W/V per rekening en in de zijbalk rekent een positie zonder koers niet meer als verlies
+  van haar volledige kostprijs. "Sinds je vorige bezoek" slaat een onvolledige waarde over.
+- 🔄 Ververs prijzen probeert nu echt alles opnieuw en bewaart het resultaat. De zijbalk
+  gebruikt dezelfde opgeslagen koersen als het dashboard.
+
+Eenmalige migratie bij de eerste start: alle faaltellers gaan op nul, zodat activa die door
+een storing stilgelegd waren meteen weer opgehaald worden.
+
 ## 1.8.22
 ### 💱 Dividenden met vreemde munt én EUR in dezelfde keten
 

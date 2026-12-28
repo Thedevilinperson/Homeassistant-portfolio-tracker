@@ -575,8 +575,8 @@ def page_assets():
                 "Mislukt": cc.NumberColumn(
                     disabled=True, format="%d",
                     help=f"Aantal mislukte koersophalingen op rij. Vanaf "
-                         f"{md.MAX_PRICE_FAILURES} stopt de app met proberen voor dit activum "
-                         "(geen nutteloze netwerkcalls en logruis meer). Heractiveer hieronder "
+                         f"{md.MAX_PRICE_FAILURES} probeert de app het voor dit activum nog één keer "
+                         "per dag. Een internetstoring telt niet mee. Heractiveer hieronder "
                          "of zet een handmatige koers."),
                 "Enkel handm.": cc.CheckboxColumn(
                     help="Sla ALLE onlinebronnen over voor dit effect en gebruik enkel de "
@@ -630,13 +630,12 @@ def page_assets():
                   and not a.get("manual_only")]
         if _stuck:
             st.warning(
-                f"⏸️ Koersophaling **gestopt** voor {len(_stuck)} activum/activa na "
+                f"⏸️ Koersophaling **beperkt tot één poging per dag** voor {len(_stuck)} activum/activa na "
                 f"{md.MAX_PRICE_FAILURES} mislukte pogingen op rij: "
                 + ", ".join(asset_label(a["ticker"], a_names) for a in _stuck)
                 + ".  Vijf bronnen die tien keer na elkaar niets vinden, wijst op een effect dat "
-                  "nergens genoteerd staat — verdere pogingen zijn dan enkel verspilde "
-                  "netwerkcalls. Zet een **handmatige koers** (en vink **Enkel handm.** aan), of "
-                  "heractiveer hieronder als je denkt dat het een tijdelijke storing was.")
+                  "nergens genoteerd staat. Zet een **handmatige koers** (en vink **Enkel handm.** aan), of "
+                  "heractiveer hieronder om meteen opnieuw te proberen.")
             rc1, rc2 = st.columns([3, 1])
             _rsel = rc1.multiselect("Heractiveren", [a["ticker"] for a in _stuck],
                                     default=[a["ticker"] for a in _stuck],
