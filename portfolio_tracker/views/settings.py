@@ -944,13 +944,16 @@ def page_settings():
         if st.button("🔄 Prijzen nu ophalen en opslaan"):
             with st.spinner("Koersen ophalen..."):
                 tickers = [a["ticker"] for a in assets]
-                prices  = md.get_prices_for_tickers(tickers)
+                md.reset_fetch_state()
+                prices  = md.get_prices_for_tickers(tickers, allow_stale=False)
+                _ok = sum(1 for i in prices.values() if i["price"] is not None)
                 for ticker, info in prices.items():
                     if info["price"] is not None:
                         db.save_price(ticker, info["price"], info.get("currency", "EUR"))
                 clear_cache()
                 md._CACHE.clear()
-            st.success(f"✅ Koersen opgeslagen voor {len(prices)} ticker(s).")
+            (st.success if _ok == len(prices) else st.warning)(
+                f"Koersen opgeslagen voor {_ok} van de {len(prices)} ticker(s).")
         st.divider()
         st.subheader("💱 EUR-omrekening")
         st.caption("Reken bestaande transacties en dividenden om naar EUR met de wisselkoers op hun eigen datum. Nodig na de migratie of na het importeren van oude (USD/GBP/…) data.")

@@ -156,6 +156,12 @@ def get_overview(year: int, account=None, live: bool = False) -> dict:
     tickers, _closed = tax_mod.open_position_tickers()
     prices = md.get_prices_for_tickers(tickers,
                                        max_stale_minutes=None if live else 20)
+    if live:
+        # Vers opgehaalde koersen meteen bewaren: anders leest de volgende paginalading
+        # weer de oude stand uit de database.
+        for _t, _i in prices.items():
+            if _i["price"] is not None and not _i.get("stale"):
+                db.save_price(_t, _i["price"], _i.get("currency") or "EUR")
     overview = tax_mod.calculate_tax_overview(year=year, current_prices=prices,
                                               account=account)
     # Geblokkeerde stukken (werkgeversplannen/FCPE) meteen mee berekenen en in het
@@ -174,6 +180,40 @@ def get_overview(year: int, account=None, live: bool = False) -> dict:
 
 def clear_cache():
     get_overview.clear()
+
+
+def valuation_warning(overview: dict):
+    """Meld het als de getoonde waarde (deels) op oude koersen steunt of onvolledig is.
+    Een lager totaal door een ontbrekende koers mag nooit op een koersdaling lijken."""
+    stale = overview.get("stale_prices") or {}
+    fx = overview.get("stale_fx") or {}
+    missing = overview.get("missing_prices") or []
+    if not (stale or fx or missing):
+        return
+    names = asset_name_map()
+
+    def _list(items, limit=8):
+        items = list(items)
+        return (", ".join(items[:limit])
+                + (f" en {len(items) - limit} andere" if len(items) > limit else ""))
+
+    if missing:
+        st.error(f"⚠️ **Portefeuillewaarde onvolledig**: {len(missing)} positie(s) zonder "
+                 "koers of wisselkoers tellen niet mee in het totaal: "
+                 + _list(asset_label(t, names) for t in missing)
+                 + ". Dit is geen koersdaling. Zie 🏢 Activa voor de oorzaak.")
+    if stale or fx:
+        bits = []
+        if stale:
+            bits.append(f"{len(stale)} positie(s) staan aan de laatst bekende koers: "
+                        + _list(f"{asset_label(t, names)} ({_short_ts(ts)})"
+                                for t, ts in sorted(stale.items(), key=lambda kv: kv[1])))
+        if fx:
+            bits.append("laatst bekende wisselkoers voor "
+                        + _list(f"{c} ({_short_ts(ts)})" for c, ts in sorted(fx.items())))
+        st.warning("🕒 **Niet alle koersen zijn actueel.** " + "; ".join(bits)
+                   + ". De app probeert vanzelf opnieuw; meteen proberen kan met "
+                     "🔄 Ververs prijzen op 💼 Portefeuille.")
 
 
 def daily_pl(pv: dict, accounts=None) -> dict:

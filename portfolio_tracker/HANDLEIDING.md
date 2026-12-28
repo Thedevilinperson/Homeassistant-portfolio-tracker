@@ -213,11 +213,20 @@ Yahoo, en als laatste redmiddel de handmatige koers.
 Drie mechanismen houden dit betaalbaar:
 
 - Faalden zonet alle bronnen voor een effect, dan worden ze dertig minuten overgeslagen.
+  Dat overslaan telt niet als mislukte poging.
 - Effecten die je op "enkel handmatig" zet, worden nooit online opgezocht.
-- Na tien mislukte pogingen op rij stopt de app met proberen voor dat effect, tot je
-  de teller terugzet op de Activa-pagina of een handmatige koers instelt.
+- Na tien mislukte pogingen op rij probeert de app het voor dat effect nog één keer per
+  dag, tot er weer een koers is, je de teller terugzet op de Activa-pagina of een
+  handmatige koers instelt.
 
-Dat laatste is geen fout maar een oplossing. Sommige effecten, zoals een
+**Internetstoring.** Is geen enkele koersbron bereikbaar, dan ligt het niet aan je
+effecten: de tellers blijven staan en de app herneemt zodra de verbinding terug is.
+Intussen rekent ze met de laatst bekende koers en wisselkoers. Een melding op het
+dashboard en de portefeuillepagina toont welke posities dat zijn en van wanneer de koers
+is. Een oude koers komt nooit met een nieuw tijdstip in de historiek, en een oude
+wisselkoers wordt nooit gebruikt om een transactie of dividend te boeken.
+
+Een handmatige koers is geen fout maar een oplossing. Sommige effecten, zoals een
 niet-beursgenoteerde warrant, staan nergens publiek genoteerd. Een handmatige koers
 is dan het juiste antwoord.
 
@@ -1447,7 +1456,7 @@ onbetrouwbaar bleken staan achteraan of zijn verdwenen. Een effect dat nergens
 publiek genoteerd staat krijgt een handmatige koers: dat is geen tekortkoming van de
 app maar een eigenschap van het product.
 
-De faalgrens van tien pogingen bestaat omdat de logs anders volliepen met vijf
+De faalgrens van tien pogingen (daarna nog één per dag) bestaat omdat de logs anders volliepen met vijf
 mislukte netwerkcalls per effect per vijf minuten, voor een koers die er toch niet is.
 
 ### 10.8 Fiscale parameters zijn instellingen, geen code
@@ -1735,8 +1744,13 @@ netwerkschijf.
 
 **Een positie heeft geen koers.** Kijk eerst op `🩺 Status`, gebruik dan
 `🔬 Bronnen diagnose` op de Activa-pagina. Werkt geen enkele bron, dan is een
-handmatige koers het juiste antwoord. Gaf de app het op na tien pogingen, dan
-heractiveer je het ophalen op dezelfde pagina.
+handmatige koers het juiste antwoord. Na tien mislukte pogingen probeert de app nog één
+keer per dag; meteen opnieuw proberen doe je met **Heractiveer** op dezelfde pagina.
+
+**De portefeuillewaarde lijkt plots gezakt.** Kijk of er een melding staat op het
+dashboard. "Portefeuillewaarde onvolledig" betekent dat posities zonder koers niet
+meetellen; dat is geen koersdaling. "Niet alle koersen zijn actueel" betekent dat de app
+met de laatst bekende koers rekent, meestal door een internetstoring.
 
 **De TOB klopt niet met mijn afschrift.** Controleer in deze volgorde:
 

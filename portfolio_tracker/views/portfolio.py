@@ -20,7 +20,7 @@ from views.common import (
     asset_name_map, clear_cache, delta_color, dividend_net_eur,
     dividends_net_eur, eur, get_overview, num, pct, per_asset_result,
     perf_mode, perf_net, render_realized_history, show_df, sign_icon,
-    sticky, sticky_save
+    sticky, sticky_save, valuation_warning
 )
 
 logger = logging.getLogger("app.portfolio")
@@ -34,7 +34,7 @@ def page_portfolio():
     col_btn, col_acct, _ = st.columns([1, 2, 3])
     if col_btn.button("🔄 Ververs prijzen"):
         clear_cache()
-        md._CACHE.clear()
+        md.reset_fetch_state()
         # Eenmalig live ophalen forceren: get_overview leest anders gewoon de
         # opgeslagen scheduler-koersen terug (DB-first sinds 0.30.0).
         st.session_state["force_live_prices"] = True
@@ -61,6 +61,7 @@ def page_portfolio():
             st.info("Geen open posities. Voeg transacties toe via ➕ Transacties.")
         return
 
+    valuation_warning(overview)
     assets_map = {a["ticker"]: a for a in assets}
     accset = set(acct) if acct else None
 

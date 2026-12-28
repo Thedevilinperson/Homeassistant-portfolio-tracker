@@ -111,17 +111,25 @@ with st.sidebar:
     try:
         assets = db.get_assets()
         if assets:
-            tickers = [a["ticker"] for a in assets]
-            prices  = md.get_prices_for_tickers(tickers)
             all_txns = db.get_transactions()
             positions, _ = tax_mod.build_fifo_positions(all_txns)
+            # Enkel open posities, en uit dezelfde opgeslagen koersen als het dashboard:
+            # zo tonen beide hetzelfde totaal en kost de zijbalk geen netwerkcalls.
+            tickers, _ = tax_mod.open_position_tickers()
+            prices  = md.get_prices_for_tickers(tickers, max_stale_minutes=20)
             pos_vals = tax_mod.get_position_values(positions, prices)
             total_v = sum(p["current_value"] for p in pos_vals.values() if p["current_value"])
-            total_c = sum(p["total_cost"]    for p in pos_vals.values())
+            total_c = sum(p["total_cost"]    for p in pos_vals.values()
+                          if p["current_value"] is not None)
             gl = total_v - total_c
             icon = "🟢" if gl >= 0 else "🔴"
             st.metric("💼 Waarde", eur(total_v))
             st.caption(f"{icon} {eur(gl)} ({pct(gl/total_c*100 if total_c else 0)})")
+            _gaps = tax_mod.valuation_gaps(pos_vals)
+            if _gaps["missing_prices"]:
+                st.caption(f"⚠️ Onvolledig: {len(_gaps['missing_prices'])} positie(s) zonder koers")
+            elif _gaps["stale_prices"] or _gaps["stale_fx"]:
+                st.caption("🕒 Deels op laatst bekende koersen")
     except Exception:
         pass
 

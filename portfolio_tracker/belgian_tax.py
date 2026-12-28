@@ -1025,6 +1025,9 @@ def get_position_values(positions: dict, current_prices: dict) -> dict[str, dict
         native     = price_info.get("price")
         currency   = price_info.get("currency", "EUR")
         price_eur  = _price_eur(native, currency)
+        fx_as_of   = None
+        if native is not None and (currency or "EUR") != "EUR":
+            fx_as_of = market_data.valuation_rate(currency)[1]
 
         if price_eur is not None:
             curr_value    = qty * price_eur
@@ -1043,8 +1046,26 @@ def get_position_values(positions: dict, current_prices: dict) -> dict[str, dict
             "current_value":            curr_value,     # EUR
             "unrealized_gain_loss":     unreal_gl,      # EUR
             "unrealized_gain_loss_pct": unreal_gl_pct,
+            # Tijdstip van de koers/wisselkoers als die NIET actueel is, anders None.
+            "price_as_of":              price_info.get("as_of") if price_info.get("stale") else None,
+            "fx_as_of":                 fx_as_of,
         }
     return result
+
+
+def valuation_gaps(pos_values: dict) -> dict:
+    """Welke posities zijn niet met een actuele koers gewaardeerd?
+      stale_prices {ticker: tijdstip}  laatst bekende koers gebruikt
+      stale_fx     {munt: tijdstip}    laatst bekende wisselkoers gebruikt
+      missing_prices [ticker]          helemaal geen waarde: telt NIET mee in het totaal"""
+    return {
+        "stale_prices": {t: p["price_as_of"] for t, p in pos_values.items()
+                         if p.get("price_as_of") and p["current_value"] is not None},
+        "stale_fx": {p["current_price_currency"]: p["fx_as_of"] for p in pos_values.values()
+                     if p.get("fx_as_of")},
+        "missing_prices": sorted(t for t, p in pos_values.items()
+                                 if p["current_value"] is None),
+    }
 
 
 # ── Per-rekening samenvatting ─────────────────────────────────────────────────
@@ -1060,12 +1081,15 @@ def account_summary(transactions: list[dict], current_prices: dict) -> dict[str,
         pv = get_position_values(positions, current_prices)
         cost  = sum(p["total_cost"] for p in pv.values())
         value = sum(p["current_value"] for p in pv.values() if p["current_value"] is not None)
-        gl    = value - cost
+        # W/V enkel over posities MET een waarde: een positie zonder koers is geen verlies
+        # ter grootte van haar volledige kostprijs.
+        priced_cost = sum(p["total_cost"] for p in pv.values() if p["current_value"] is not None)
+        gl    = value - priced_cost
         out[acct] = {
             "cost_basis":    cost,
             "current_value": value,
             "gain_loss":     gl,
-            "gain_loss_pct": (gl / cost * 100) if cost > 0 else 0.0,
+            "gain_loss_pct": (gl / priced_cost * 100) if priced_cost > 0 else 0.0,
             "n_positions":   len(pv),
         }
     return out
@@ -1291,6 +1315,7 @@ def calculate_tax_overview(year: int | None = None,
         "total_withholding_tax": wh_tax,
         "total_dividends_net":   net_div,
         "total_portfolio_value": total_curr_val,
+        **valuation_gaps(pos_values),
         "total_cost_basis":      total_cost_bas,
         "unrealized_gl":         total_unreal,
         "total_costs":           costs_total,

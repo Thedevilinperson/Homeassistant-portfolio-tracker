@@ -546,6 +546,15 @@ def _migrate(conn):
     if not _column_exists(cur, "assets", "price_fail_count"):
         cur.execute("ALTER TABLE assets ADD COLUMN price_fail_count INTEGER DEFAULT 0")
 
+    # Eenmalig (1.8.23): faaltellers op nul. Vóór deze versie telde een internetstoring mee,
+    # waardoor activa met een perfect werkende bron definitief stilgelegd konden zijn. Wat
+    # echt nergens genoteerd staat, bereikt de grens vanzelf opnieuw.
+    if not cur.execute("SELECT 1 FROM settings WHERE key='migr_price_fail_reset_1823'").fetchone():
+        cur.execute("UPDATE assets SET price_fail_count=0 WHERE COALESCE(price_fail_count,0) > 0")
+        logger.info("Faaltellers van de koersophaling teruggezet voor %s activum(s).", cur.rowcount)
+        cur.execute("INSERT OR REPLACE INTO settings (key,value,updated_at) "
+                    "VALUES ('migr_price_fail_reset_1823','1',datetime('now'))")
+
     # Eigen wisselkoers: je broker hanteert vaak zijn eigen FX-koers (soms met een
     # auto-FX-marge erin verwerkt). Die koers hoort BIJ DE TRANSACTIE en mag nooit
     # overschreven worden door een herberekening met de historische marktkoers.
